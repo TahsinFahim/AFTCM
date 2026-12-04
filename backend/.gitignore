@@ -2,6 +2,7 @@
 !.env.example
 .neon
 dist/
+generated/
 data/
 node_modules/
 *.tsbuildinfo
