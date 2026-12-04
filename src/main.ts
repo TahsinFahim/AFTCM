@@ -5,7 +5,7 @@ import {
   Get, HttpCode, Module, Param, Patch, Post, Query, Req, Res, UnauthorizedException
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '../generated/prisma/index.js';
 import type { Request, Response } from 'express';
 
 const db = new PrismaClient();
