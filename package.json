@@ -4,8 +4,8 @@
   "type": "module",
   "scripts": {
     "dev": "npm run build && npm start",
-    "build": "prisma generate && tsc -p tsconfig.api.json",
-    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/api/main.js",
+    "build": "prisma generate && tsc -p tsconfig.json",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/main.js",
     "db:migrate": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/prisma-migrate.mjs deploy",
     "db:status": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/prisma-migrate.mjs status"
   },

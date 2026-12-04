@@ -2,12 +2,12 @@
   "compilerOptions": {
     "target": "ES2022",
     "module": "NodeNext",
-    "rootDir": "api",
-    "outDir": "dist/api",
+    "rootDir": "src",
+    "outDir": "dist",
     "strict": true,
     "experimentalDecorators": true,
     "emitDecoratorMetadata": true,
     "skipLibCheck": true
   },
-  "include": ["api/**/*.ts"]
+  "include": ["src/**/*.ts"]
 }
