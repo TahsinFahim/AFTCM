@@ -10,6 +10,7 @@ import type { Request, Response } from 'express';
 
 const db = new PrismaClient();
 const day = 86_400_000;
+const pendingTimeout = 5 * 60_000;
 const cutoff = () => new Date(Date.now() - 20 * day);
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
 const userFields = { id: true, email: true, name: true, active: true, admin: true } as const;
@@ -70,6 +71,17 @@ const statusRanks: Record<string, number> = { sent: 1, failed: 2, delivered: 3, 
 class InboxController {
   @Get('health')
   health() { return 'OK'; }
+
+  @Get('api/cron/cleanup')
+  async cleanup(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
+    response.setHeader('Cache-Control', 'no-store');
+    const secret = process.env.CRON_SECRET;
+    if (!secret || !equal(request.get('authorization') ?? '', `Bearer ${secret}`)) {
+      throw new UnauthorizedException();
+    }
+    await prune();
+    return { ok: true };
+  }
 
   @Get('webhooks/whatsapp')
   verify(@Query('hub.mode') mode: string, @Query('hub.verify_token') token: string, @Query('hub.challenge') challenge: string) {
@@ -194,11 +206,17 @@ class InboxController {
   @Get('api/chats/:contact')
   async chat(@Req() request: Request, @Param('contact') contact: string) {
     await currentUser(request);
-    return (await db.message.findMany({
+    const messages = await db.message.findMany({
       where: { contact, createdAt: { gte: cutoff() } },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
       include: { sender: { select: { name: true } } }
-    })).reverse();
+    });
+    const staleBefore = Date.now() - pendingTimeout;
+    return messages.reverse().map(message =>
+      message.status === 'pending' && +message.createdAt < staleBefore
+        ? { ...message, status: 'unconfirmed' }
+        : message
+    );
   }
 
   @Post('api/chats/:contact')
@@ -256,13 +274,13 @@ async function prune() {
     db.deliveryStatus.deleteMany({ where: { updatedAt: { lt: threshold } } }),
     db.session.deleteMany({ where: { expiresAt: { lt: new Date() } } }),
     db.message.updateMany({
-      where: { status: 'pending', createdAt: { lt: new Date(Date.now() - 5 * 60_000) } },
+      where: { status: 'pending', createdAt: { lt: new Date(Date.now() - pendingTimeout) } },
       data: { status: 'unconfirmed' }
     })
   ]);
 }
 
-async function main() {
+async function bootstrap() {
   if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL in .env.');
   const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
   if (ADMIN_EMAIL || ADMIN_PASSWORD) {
@@ -271,15 +289,18 @@ async function main() {
       where: { email }, update: {}, create: { email, name: 'Admin', passwordHash: passwordHash(password), admin: true }
     });
   }
-  await prune();
+  const runsOnVercel = process.env.VERCEL === '1';
+  if (!runsOnVercel) await prune();
   const app = await NestFactory.create(AppModule, { rawBody: true });
   app.enableShutdownHooks();
   app.getHttpAdapter().getInstance().disable('x-powered-by');
-  await app.listen(Number(process.env.PORT ?? 3001), process.env.HOST ?? '127.0.0.1');
-  setInterval(() => { void prune().catch(() => console.error('Could not prune inbox data.')); }, 60_000).unref();
+  await app.listen(Number(process.env.PORT ?? 3001), process.env.HOST ?? (runsOnVercel ? '0.0.0.0' : '127.0.0.1'));
+  if (!runsOnVercel) {
+    setInterval(() => { void prune().catch(() => console.error('Could not prune inbox data.')); }, 60_000).unref();
+  }
 }
 
-main().catch(async () => {
+bootstrap().catch(async () => {
   console.error('Inbox API failed to start. Check PostgreSQL connectivity, migrations and bootstrap configuration.');
   await db.$disconnect();
   process.exitCode = 1;
