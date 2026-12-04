@@ -1,0 +1,7 @@
+.env*
+!.env.example
+.neon
+dist/
+data/
+node_modules/
+*.tsbuildinfo

@@ -1,0 +1,28 @@
+{
+  "name": "onehaatbd-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "npm run build && npm start",
+    "build": "prisma generate && tsc -p tsconfig.api.json",
+    "start": "node --env-file-if-exists=.env --env-file-if-exists=.env.local dist/api/main.js",
+    "db:migrate": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/prisma-migrate.mjs deploy",
+    "db:status": "node --env-file-if-exists=.env --env-file-if-exists=.env.local scripts/prisma-migrate.mjs status"
+  },
+  "dependencies": {
+    "@neon/config": "^1.14.17",
+    "@neon/env": "^2.1.20",
+    "@nestjs/common": "^11.1.0",
+    "@nestjs/core": "^11.1.0",
+    "@nestjs/platform-express": "^11.1.0",
+    "@prisma/client": "6.19.3",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "^7.8.2"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/node": "^24.0.0",
+    "prisma": "6.19.3",
+    "typescript": "^5.9.0"
+  }
+}
