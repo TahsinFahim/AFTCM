@@ -1,0 +1,49 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  name         String
+  passwordHash String
+  admin        Boolean   @default(false)
+  active       Boolean   @default(true)
+  sessions     Session[]
+  messages     Message[]
+}
+
+model Session {
+  id        String   @id
+  userId    String
+  expiresAt DateTime
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Message {
+  id           String   @id @default(uuid())
+  whatsappId   String?  @unique
+  contact      String
+  contactName  String?
+  body         String
+  incoming     Boolean
+  status       String
+  createdAt    DateTime @default(now())
+  senderId     String?
+  sender       User?    @relation(fields: [senderId], references: [id])
+
+  @@index([contact, createdAt])
+  @@index([createdAt])
+}
+
+model DeliveryStatus {
+  whatsappId String   @id
+  status     String
+  rank       Int
+  updatedAt  DateTime @default(now())
+}
