@@ -7,9 +7,11 @@ import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pathToFileURL } from 'node:url';
 import {
   BadGatewayException, BadRequestException, Body, ConflictException, Controller, ForbiddenException,
-  Get, HttpCode, Module, NotFoundException, Param, Patch, Post, Query, Req, Res, ServiceUnavailableException, UnauthorizedException
+  Get, HttpCode, Module, NotFoundException, Param, Patch, Post, Query, Req, Res, ServiceUnavailableException,
+  UnauthorizedException, UploadedFile, UseInterceptors
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Prisma, PrismaClient } from '../generated/prisma/index.js';
 import type { Express, Request, Response } from 'express';
 
@@ -76,6 +78,41 @@ type WhatsAppEvent = {
 const statusRanks: Record<string, number> = { sent: 1, failed: 2, delivered: 3, read: 4 };
 const audioTypes = new Set(['audio/aac', 'audio/amr', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
 const audioRetention = 7 * day;
+const maxAttachmentBytes = 4_000_000;
+const attachmentTypes = {
+  'image/jpeg': 'image',
+  'image/png': 'image',
+  'application/pdf': 'document',
+  'audio/mpeg': 'audio',
+  'audio/ogg': 'audio',
+  'audio/mp4': 'audio',
+  'video/mp4': 'video'
+} as const;
+
+type AttachmentMime = keyof typeof attachmentTypes;
+type Upload = { buffer: Buffer; mimetype: string; originalname: string; size: number };
+
+function validateAttachment(file: Upload | undefined) {
+  if (!file?.size || file.size > maxAttachmentBytes || !Object.hasOwn(attachmentTypes, file.mimetype)) {
+    throw new BadRequestException('Choose a supported file up to 4 MB.');
+  }
+  const mime = file.mimetype as AttachmentMime;
+  const bytes = file.buffer;
+  const isMp4 = bytes.length >= 12 && bytes.toString('ascii', 4, 8) === 'ftyp';
+  const valid = {
+    'image/jpeg': bytes.subarray(0, 3).equals(Buffer.from([255, 216, 255])),
+    'image/png': bytes.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])),
+    'application/pdf': bytes.toString('ascii', 0, 5) === '%PDF-',
+    'audio/mpeg': bytes.toString('ascii', 0, 3) === 'ID3' || (bytes[0] === 255 && (bytes[1] & 224) === 224),
+    'audio/ogg': bytes.toString('ascii', 0, 4) === 'OggS' && bytes.subarray(0, 512).includes('OpusHead'),
+    'audio/mp4': isMp4,
+    'video/mp4': isMp4
+  };
+  if (!valid[mime]) throw new BadRequestException('The file contents do not match a supported format.');
+  const filename = Buffer.from(file.originalname, 'latin1').toString('utf8')
+    .replace(/[\u0000-\u001f\u007f/\\]/g, '').trim().slice(0, 180) || 'Attachment';
+  return { file, filename, mime, type: attachmentTypes[mime] };
+}
 
 function audioType(value: string | null | undefined) {
   const type = value?.split(';', 1)[0].trim().toLowerCase();
@@ -304,7 +341,7 @@ class InboxController {
     response.setHeader('Cache-Control', 'private, no-store');
     await currentUser(request);
     const message = await db.message.findFirst({
-      where: { id, incoming: true, createdAt: { gte: new Date(Date.now() - audioRetention) } },
+      where: { id, createdAt: { gte: new Date(Date.now() - audioRetention) } },
       select: { audioMediaId: true, audioMimeType: true }
     });
     if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
@@ -364,10 +401,26 @@ class InboxController {
   @Post('api/chats/:contact')
   async reply(@Req() request: Request, @Param('contact') contact: string, @Body() body: { id?: unknown; text?: unknown }) {
     requireJson(request);
-    const user = await currentUser(request);
-    const id = body?.id;
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
-    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id) || !text || text.length > 4096) throw new BadRequestException('Enter a valid reply.');
+    if (!text || text.length > 4096) throw new BadRequestException('Enter a valid reply.');
+    return this.submitReply(request, contact, body?.id, text);
+  }
+
+  @Post('api/chats/:contact/attachment')
+  @UseInterceptors(FileInterceptor('file', {
+    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 1, fieldSize: 64 }
+  }))
+  async sendAttachment(@Req() request: Request, @Param('contact') contact: string, @Body('id') id: unknown,
+    @UploadedFile() file: Upload | undefined) {
+    if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();
+    const attachment = validateAttachment(file);
+    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, attachment);
+  }
+
+  private async submitReply(request: Request, contact: string, id: unknown, text: string,
+    attachment?: ReturnType<typeof validateAttachment>) {
+    const user = await currentUser(request);
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const last = await db.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
     if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
     const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
@@ -375,14 +428,40 @@ class InboxController {
     const accepted = await db.message.createMany({ skipDuplicates: true, data: {
       id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id
     } });
-    if (!accepted.count) return { id };
+    if (!accepted.count) {
+      if (!attachment) return { id };
+      const existing = await db.message.findFirst({ where: { id, contact, senderId: user.id }, select: { status: true } });
+      if (!existing) throw new ConflictException('Upload ID already in use.');
+      return { id, status: existing.status };
+    }
     let status = 'unconfirmed';
     let whatsappId: string | undefined;
+    let audioMediaId: string | undefined;
+    let attemptedSend = false;
     try {
-      const response = await fetch(`https://graph.facebook.com/${version}/${phoneId}/messages`, {
+      const graphUrl = `https://graph.facebook.com/${version}/${phoneId}`;
+      const authorization = { Authorization: `Bearer ${token}` };
+      let payload: object = { type: 'text', text: { body: text } };
+      if (attachment) {
+        const data = new FormData();
+        data.set('messaging_product', 'whatsapp');
+        data.set('file', new Blob([Uint8Array.from(attachment.file.buffer)], { type: attachment.mime }), attachment.filename);
+        const upload = await fetch(graphUrl + '/media', {
+          method: 'POST', signal: AbortSignal.timeout(10_000), headers: authorization, body: data
+        });
+        if (!upload.ok) throw new Error('Media upload failed');
+        const { id: mediaId } = await upload.json() as { id?: unknown };
+        if (typeof mediaId !== 'string' || !/^\d{1,40}$/.test(mediaId)) throw new Error('Invalid media ID');
+        if (attachment.type === 'audio') audioMediaId = mediaId;
+        payload = { type: attachment.type, [attachment.type]: {
+          id: mediaId, ...(attachment.type === 'document' ? { filename: attachment.filename } : {})
+        } };
+      }
+      attemptedSend = true;
+      const response = await fetch(graphUrl + '/messages', {
         method: 'POST', signal: AbortSignal.timeout(15000),
-        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: contact, type: 'text', text: { body: text } })
+        headers: { ...authorization, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ messaging_product: 'whatsapp', to: contact, ...payload })
       });
       if (response.ok) {
         const result = await response.json() as { messages?: { id: string }[] };
@@ -392,17 +471,19 @@ class InboxController {
         status = 'failed';
       }
     } catch {
-      // Meta may have accepted the message before the connection failed.
+      if (!attemptedSend) status = 'failed';
     }
     await db.$transaction(async transaction => {
       if (whatsappId) await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${whatsappId}, 0))`;
-      await transaction.message.update({ where: { id }, data: { whatsappId, status } });
+      await transaction.message.update({ where: { id }, data: {
+        whatsappId, status, audioMediaId, audioMimeType: audioMediaId ? attachment?.mime : undefined
+      } });
       if (whatsappId) {
         await transaction.$executeRaw`UPDATE "Message" SET status = d.status FROM "DeliveryStatus" d
           WHERE "Message".id = ${id} AND d."whatsappId" = ${whatsappId}`;
       }
     });
-    return { id };
+    return attachment ? { id, status } : { id };
   }
 }
 
