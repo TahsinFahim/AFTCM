@@ -51,8 +51,8 @@ export class MessagingService {
     const user = await this.auth.currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const messenger = messengerRecipient(contact);
-    if (messenger && (attachment || replyToId !== undefined || text.length > 2000)) {
-      throw new BadRequestException('Messenger supports plain text replies up to 2,000 characters.');
+    if (messenger && (replyToId !== undefined || (!attachment && text.length > 2000))) {
+      throw new BadRequestException('Messenger replies support up to 2,000 characters without a quoted message.');
     }
     const last = await this.prisma.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
     if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
@@ -85,18 +85,34 @@ export class MessagingService {
     }
     if (messenger && sendMessenger) {
       let status = 'unconfirmed';
+      let reference: string | undefined;
+      let attemptedSend = false;
       try {
-        const response = await sendMessenger(messenger.recipientId, text);
+        let message: object = { text };
+        if (attachment) {
+          const type = attachment.type === 'document' ? 'file' : attachment.type;
+          const blob = new Blob([Uint8Array.from(attachment.file.buffer)], { type: attachment.mime });
+          const attachmentId = await this.messenger.uploadAttachment(messenger.pageId, type, blob, attachment.filename);
+          message = { attachment: { type, payload: { attachment_id: attachmentId } } };
+        }
+        attemptedSend = true;
+        const response = await sendMessenger(messenger.recipientId, message);
         if (response.ok) {
           const result = await response.json() as { message_id?: string };
-          if (result.message_id) status = 'sent';
+          if (typeof result.message_id === 'string' && result.message_id) {
+            status = 'sent';
+            if (attachment) reference = JSON.stringify({ mid: result.message_id, index: 0 });
+          }
         } else if (response.status < 500) {
           status = 'failed';
         }
       } catch {
-        // A network error leaves delivery uncertain. Do not automatically send again.
+        if (!attemptedSend) status = 'failed';
       }
-      await this.prisma.message.update({ where: { id }, data: { status } });
+      await this.prisma.message.update({ where: { id }, data: {
+        status,
+        ...(attachment?.type === 'audio' ? { audioMediaId: reference, audioMimeType: attachment.mime } : { attachmentId: reference })
+      } });
       return { id, status };
     }
     if (!whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');

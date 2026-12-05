@@ -1,3 +1,8 @@
+export interface MessengerAttachment {
+  type?: string;
+  payload?: { url?: string; name?: string };
+}
+
 export interface MessengerEvent {
   object?: string;
   entry?: {
@@ -6,7 +11,7 @@ export interface MessengerEvent {
       sender?: { id?: string };
       recipient?: { id?: string };
       timestamp?: number;
-      message?: { mid?: string; text?: string; is_echo?: boolean; attachments?: unknown[] };
+      message?: { mid?: string; text?: string; is_echo?: boolean; attachments?: MessengerAttachment[] };
     }[];
   }[];
 }

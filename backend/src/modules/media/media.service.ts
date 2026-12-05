@@ -11,6 +11,8 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import type { MediaStream } from './interfaces/media-stream.interface.js';
+import { MessengerService } from '../messenger/messenger.service.js';
+import { messengerRecipient } from '../messenger/messenger-contact.js';
 
 @Injectable()
 export class MediaService {
@@ -18,7 +20,8 @@ export class MediaService {
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
     private readonly workflow: ChatWorkflowService,
-    private readonly whatsapp: WhatsAppClient
+    private readonly whatsapp: WhatsAppClient,
+    private readonly messenger: MessengerService
   ) {}
 
   async playAudio(request: Request, id: string, response: Response) {
@@ -30,7 +33,7 @@ export class MediaService {
     });
     if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
     await this.workflow.requireVisibleChat(message.contact, user);
-    return this.streamMedia(request, response, { id: message.audioMediaId, kind: 'audio', storedMime: message.audioMimeType });
+    return this.streamMedia(request, response, message.contact, { id: message.audioMediaId, kind: 'audio', storedMime: message.audioMimeType });
   }
 
   async openAttachment(request: Request, id: string, response: Response) {
@@ -42,22 +45,28 @@ export class MediaService {
     });
     if (!message?.attachmentId || !isAttachmentKind(message.attachmentType)) throw new NotFoundException('Attachment unavailable.');
     await this.workflow.requireVisibleChat(message.contact, user);
-    return this.streamMedia(request, response, {
+    return this.streamMedia(request, response, message.contact, {
       id: message.attachmentId, kind: message.attachmentType, storedMime: message.attachmentMimeType, filename: message.attachmentFilename
     });
   }
 
-  private async streamMedia(request: Request, response: Response, { id, kind, storedMime, filename }: MediaStream) {
-
+  private async streamMedia(request: Request, response: Response, contact: string, { id, kind, storedMime, filename }: MediaStream) {
+    const messenger = messengerRecipient(contact);
     const { version, phoneId, token } = whatsappConfig();
-    if (!version || !phoneId || !token) throw new ServiceUnavailableException('Media unavailable.');
+    const whatsapp = version && phoneId && token ? { version, phoneId, token } : undefined;
+    if (!messenger && !whatsapp) throw new ServiceUnavailableException('Media unavailable.');
     const controller = new AbortController();
     const cancel = () => controller.abort();
     response.once('close', cancel);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
     const previewPdf = kind === 'document' && request.query.preview === 'pdf';
     try {
-      const { file, mimeType } = await this.whatsapp.download({ version, phoneId, token }, id, request.get("range"), signal);
+      const range = request.get('range');
+      const media = messenger ? await this.messenger.downloadAttachment(messenger.pageId, id, range, signal) :
+        whatsapp ? await this.whatsapp.download(whatsapp, id, range, signal) : undefined;
+      if (!media) throw new ServiceUnavailableException('Media unavailable.');
+      const { file, mimeType } = media;
+      const downloadName = 'filename' in media && typeof media.filename === 'string' ? media.filename : filename;
       if (file.status === 416) {
         const contentRange = file.headers.get('content-range');
         if (contentRange) response.setHeader('Content-Range', contentRange);
@@ -74,10 +83,17 @@ export class MediaService {
         await file.body?.cancel();
         throw new NotFoundException('PDF preview unavailable.');
       }
-      const type = kind === 'audio' ? types.map(audioType).find(Boolean) :
+      const type = kind === 'audio' ? types.map(value => {
+        const mime = value?.split(';', 1)[0].trim().toLowerCase();
+        if (messenger && mime === 'audio/webm') return mime;
+        if (messenger && mime === 'audio/x-m4a') return 'audio/mp4';
+        return audioType(value);
+      }).find(Boolean) :
         kind === 'document' ? previewPdf ? 'application/pdf' : 'application/octet-stream' :
           types.map(value => value?.split(';', 1)[0].trim().toLowerCase()).find(value =>
-            kind === 'image' ? value === 'image/jpeg' || value === 'image/png' : value === 'video/mp4');
+            kind === 'image' ? value === 'image/jpeg' || value === 'image/png' ||
+              Boolean(messenger && (value === 'image/gif' || value === 'image/webp'))
+              : value === 'video/mp4' || Boolean(messenger && value === 'video/webm'));
       if (!file.ok || !file.body || !type) {
         await file.body?.cancel();
         throw new BadGatewayException('Could not load media.');
@@ -86,7 +102,7 @@ export class MediaService {
       response.setHeader('Content-Type', type);
       response.setHeader('X-Content-Type-Options', 'nosniff');
       if (kind === 'document') {
-        const name = encodeURIComponent(safeFilename(filename, 'Attachment')).replace(/['()*]/g,
+        const name = encodeURIComponent(safeFilename(downloadName, 'Attachment')).replace(/['()*]/g,
           character => '%' + character.charCodeAt(0).toString(16));
         response.setHeader('Content-Disposition', `${previewPdf ? 'inline' : 'attachment'}; filename*=UTF-8''${name}`);
       }

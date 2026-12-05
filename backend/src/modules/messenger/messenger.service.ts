@@ -7,6 +7,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
 import type { MessengerEvent } from './interfaces/messenger-event.interface.js';
 import { messengerContact, messengerRecipient } from './messenger-contact.js';
+import { incomingMessengerMedia, messengerMediaUrl } from './messenger-media.js';
 
 @Injectable()
 export class MessengerService {
@@ -35,11 +36,9 @@ export class MessengerService {
         const message = item?.message;
         const sender = item?.sender?.id;
         const createdAt = new Date(item?.timestamp ?? NaN);
-        if (!message || message.is_echo || typeof message.mid !== 'string' || !message.mid ||
+        if (!message || message.is_echo || typeof message.mid !== 'string' || !message.mid || message.mid.length > 512 ||
             typeof sender !== 'string' || !/^\d{1,40}$/.test(sender) ||
             item.recipient?.id !== pageId || !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
-        const body = typeof message.text === 'string' && message.text ? message.text
-          : message.attachments?.length ? '[Messenger attachment]' : '[Messenger message]';
         const contact = messengerContact(pageId, sender);
         // Stable ID keeps webhook retries idempotent without changing IDs for WhatsApp messages.
         const id = 'messenger:' + createHash('sha256').update(JSON.stringify([contact, message.mid])).digest('hex');
@@ -48,9 +47,20 @@ export class MessengerService {
             where: { contact, contactName: { not: null }, createdAt: { gte: cutoff() } },
             select: { contactName: true }
           });
-          const inserted = await transaction.message.createMany({ skipDuplicates: true, data: {
-            id, contact, contactName: known?.contactName, body, incoming: true, status: 'received', createdAt
-          } });
+          const attachments = Array.isArray(message.attachments) ? message.attachments.slice(0, 30) : [];
+          const inserted = await transaction.message.createMany({ skipDuplicates: true, data:
+            (attachments.length ? attachments : [undefined]).map((attachment, index) => {
+              const media = attachment && incomingMessengerMedia(attachment, message.mid!, index);
+              const body = (index === 0 && typeof message.text === 'string' && message.text) ||
+                (media ? `[${'audioMediaId' in media ? 'audio' : media.attachmentType}]` :
+                  attachments.length ? '[Messenger attachment]' : '[Messenger message]');
+              return {
+                id: index ? `${id}:${index}` : id,
+                contact, contactName: known?.contactName, body, incoming: true, status: 'received',
+                createdAt: new Date(+createdAt + index), ...media
+              };
+            })
+          });
           if (inserted.count) await this.workflow.reopenOnIncoming(transaction, contact, createdAt);
         });
       }
@@ -102,11 +112,51 @@ export class MessengerService {
     const credentials = this.pageCredentials(pageId);
     if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
     const { token, version } = credentials;
-    return (recipientId: string, text: string) => fetch(`https://graph.facebook.com/${version}/${pageId}/messages`, {
+    return (recipientId: string, message: object) => fetch(`https://graph.facebook.com/${version}/${pageId}/messages`, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient: { id: recipientId }, messaging_type: 'RESPONSE', message: { text } }),
+      body: JSON.stringify({ recipient: { id: recipientId }, messaging_type: 'RESPONSE', message }),
       signal: AbortSignal.timeout(10_000)
     });
+  }
+
+  async uploadAttachment(pageId: string, type: string, blob: Blob, filename: string) {
+    const credentials = this.pageCredentials(pageId);
+    if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
+    const data = new FormData();
+    data.set('message', JSON.stringify({ attachment: { type, payload: { is_reusable: true } } }));
+    data.set('filedata', blob, filename);
+    const response = await fetch(`https://graph.facebook.com/${credentials.version}/${pageId}/message_attachments`, {
+      method: 'POST', headers: { Authorization: 'Bearer ' + credentials.token },
+      body: data, signal: AbortSignal.timeout(10_000)
+    });
+    if (!response.ok) throw new BadGatewayException('Messenger could not upload this attachment.');
+    const { attachment_id: id } = await response.json() as { attachment_id?: string };
+    if (typeof id !== 'string' || !id) throw new BadGatewayException('Messenger did not return an attachment ID.');
+    return id;
+  }
+
+  async downloadAttachment(pageId: string, reference: string, range: string | undefined, signal: AbortSignal) {
+    const credentials = this.pageCredentials(pageId);
+    if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
+    const { mid, index, url } = JSON.parse(reference) as { mid?: string; index?: number; url?: string };
+    const headers = range ? { Range: range } : undefined;
+    const direct = messengerMediaUrl(url);
+    if (direct) {
+      const file = await fetch(direct, { headers, redirect: 'manual', signal });
+      if (file.ok || file.status === 416) return { file };
+      await file.body?.cancel();
+    }
+    if (typeof mid !== 'string' || !/^[\w+=-]{1,512}$/.test(mid)) throw new BadGatewayException('Messenger media unavailable.');
+    const metadata = await fetch(`https://graph.facebook.com/${credentials.version}/${encodeURIComponent(mid)}/attachments?fields=file_url,mime_type,name`, {
+      headers: { Authorization: 'Bearer ' + credentials.token }, redirect: 'error', signal
+    });
+    if (!metadata.ok) throw new BadGatewayException('Messenger media unavailable.');
+    const { data } = await metadata.json() as { data?: { file_url?: string; mime_type?: string; name?: string }[] };
+    const item = Array.isArray(data) ? data[index ?? 0] : undefined;
+    const refreshed = messengerMediaUrl(item?.file_url);
+    if (!refreshed) throw new BadGatewayException('Messenger media unavailable.');
+    const file = await fetch(refreshed, { headers, redirect: 'manual', signal });
+    return { file, mimeType: item?.mime_type, filename: item?.name };
   }
 }

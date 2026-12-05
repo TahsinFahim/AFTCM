@@ -123,8 +123,10 @@ public backend. Use the same verify token and subscribe the configured Page to t
 
 Messenger conversations use an opaque channel-prefixed contact key scoped to the Page.
 The chat and report list APIs accept `channel=whatsapp` or `channel=messenger`. Omit the
-parameter for both. Messenger supports plain text replies and shows a placeholder for
-incoming attachments. Delivery/read receipts and historical imports are outside this version.
+parameter for both. Messenger supports text and media replies from the same chat endpoints
+as WhatsApp. Both channels accept JPG, PNG, PDF, MP3, Ogg Opus, M4A and MP4 uploads up
+to 4 MB. Incoming Messenger attachments use the authenticated audio and attachment routes.
+Playback depends on availability at Meta and the configured media retention period.
 
 Use the direct backend URL for these routes.
 
