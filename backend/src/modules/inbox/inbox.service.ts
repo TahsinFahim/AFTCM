@@ -10,6 +10,7 @@ import type { ChatSummary } from './interfaces/chat-summary.interface.js';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface.js';
 import { decodeCursor, encodeCursor } from './inbox-cursor.js';
 import { messengerContactPrefix } from '../messenger/messenger-contact.js';
+import { MessengerService } from '../messenger/messenger.service.js';
 
 type ConversationCounts = { mine: number; unassigned: number; all: number; unread: number; assignedUnread: number };
 type JsonChatSummary = Omit<ChatSummary, 'createdAt' | 'latestIncomingAt' | 'resolvedAt'> & {
@@ -25,7 +26,8 @@ export class InboxService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
-    private readonly workflow: ChatWorkflowService
+    private readonly workflow: ChatWorkflowService,
+    private readonly messenger: MessengerService
   ) {}
 
   private conversationRows(user: AuthenticatedUser, contact?: string) {
@@ -122,9 +124,12 @@ export class InboxService {
     const authenticated = performance.now();
     await this.workflow.changeForUser(user, contact, { action: 'open' });
     const assigned = performance.now();
+    await this.messenger.resolveContactName(contact);
+    const named = performance.now();
     const response = await this.threadWithSummary(user, contact);
     const timing = [
-      ['auth', authenticated - started], ['assignment', assigned - authenticated], ['history_and_summary', performance.now() - assigned]
+      ['auth', authenticated - started], ['assignment', assigned - authenticated],
+      ['contact_name', named - assigned], ['history_and_summary', performance.now() - named]
     ].map(([name, duration]) => `${name};dur=${Number(duration).toFixed(1)}`).join(', ');
     return { response, timing };
   }

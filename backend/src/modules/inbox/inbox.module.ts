@@ -4,9 +4,10 @@ import { InboxService } from './inbox.service.js';
 import { DatabaseModule } from '../../database/database.module.js';
 import { AuthModule } from '../auth/auth.module.js';
 import { ChatWorkflowModule } from '../chat-workflow/chat-workflow.module.js';
+import { MessengerModule } from '../messenger/messenger.module.js';
 
 @Module({
-  imports: [DatabaseModule, AuthModule, ChatWorkflowModule],
+  imports: [DatabaseModule, AuthModule, ChatWorkflowModule, MessengerModule],
   controllers: [InboxController],
   providers: [InboxService],
 })

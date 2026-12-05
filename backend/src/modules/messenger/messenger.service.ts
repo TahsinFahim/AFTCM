@@ -6,7 +6,7 @@ import { cutoff } from '../../config/retention.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
 import type { MessengerEvent } from './interfaces/messenger-event.interface.js';
-import { messengerContact } from './messenger-contact.js';
+import { messengerContact, messengerRecipient } from './messenger-contact.js';
 
 @Injectable()
 export class MessengerService {
@@ -44,8 +44,12 @@ export class MessengerService {
         // Stable ID keeps webhook retries idempotent without changing IDs for WhatsApp messages.
         const id = 'messenger:' + createHash('sha256').update(JSON.stringify([contact, message.mid])).digest('hex');
         await this.prisma.$transaction(async transaction => {
+          const known = await transaction.message.findFirst({
+            where: { contact, contactName: { not: null }, createdAt: { gte: cutoff() } },
+            select: { contactName: true }
+          });
           const inserted = await transaction.message.createMany({ skipDuplicates: true, data: {
-            id, contact, body, incoming: true, status: 'received', createdAt
+            id, contact, contactName: known?.contactName, body, incoming: true, status: 'received', createdAt
           } });
           if (inserted.count) await this.workflow.reopenOnIncoming(transaction, contact, createdAt);
         });
@@ -54,12 +58,50 @@ export class MessengerService {
     return 'OK';
   }
 
-  senderFor(pageId: string) {
+  private pageCredentials(pageId: string) {
     const token = process.env.MESSENGER_PAGE_ACCESS_TOKEN;
     const version = process.env.MESSENGER_GRAPH_VERSION || process.env.WA_GRAPH_VERSION;
     if (pageId !== process.env.MESSENGER_PAGE_ID || !token || !version || !/^v\d+\.\d+$/.test(version)) {
-      throw new BadGatewayException('Messenger API configuration is missing.');
+      return undefined;
     }
+    return { token, version };
+  }
+
+  async resolveContactName(contact: string) {
+    const recipient = messengerRecipient(contact);
+    if (!recipient) return;
+    const credentials = this.pageCredentials(recipient.pageId);
+    if (!credentials) return;
+    const known = await this.prisma.message.findFirst({
+      where: { contact, contactName: { not: null }, createdAt: { gte: cutoff() } },
+      select: { contactName: true }
+    });
+    let name = known?.contactName;
+    if (!name) {
+      try {
+        const response = await fetch(`https://graph.facebook.com/${credentials.version}/${recipient.recipientId}?fields=name`, {
+          headers: { Authorization: 'Bearer ' + credentials.token },
+          signal: AbortSignal.timeout(1500)
+        });
+        if (!response.ok) return;
+        const profile = await response.json() as { name?: unknown };
+        if (typeof profile?.name !== 'string') return;
+        name = profile.name.trim().slice(0, 200);
+        if (!name) return;
+      } catch {
+        return;
+      }
+    }
+    await this.prisma.message.updateMany({
+      where: { contact, contactName: null, createdAt: { gte: cutoff() } },
+      data: { contactName: name }
+    });
+  }
+
+  senderFor(pageId: string) {
+    const credentials = this.pageCredentials(pageId);
+    if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
+    const { token, version } = credentials;
     return (recipientId: string, text: string) => fetch(`https://graph.facebook.com/${version}/${pageId}/messages`, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
