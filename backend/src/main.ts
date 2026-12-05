@@ -73,7 +73,7 @@ type WhatsAppEvent = {
       text?: { body?: string }; audio?: { id?: string; mime_type?: string };
       image?: IncomingAttachment; document?: IncomingAttachment; video?: IncomingAttachment;
     }[];
-    statuses?: { id: string; status: string }[];
+    statuses?: { id: string; status: string; errors?: { code?: number }[] }[];
   } }[] }[];
 };
 type IncomingAttachment = { id?: string; mime_type?: string; filename?: string; caption?: string };
@@ -195,9 +195,13 @@ class InboxController {
               incoming: true, status: 'received', createdAt
             } });
           }
-          for (const { id, status } of value.statuses ?? []) {
+          for (const { id, status, errors } of value.statuses ?? []) {
             const rank = statusRanks[status];
             if (!id || typeof rank !== 'number') continue;
+            if (status === 'failed' && Array.isArray(errors)) {
+              const codes = errors.map(error => error?.code).filter(code => typeof code === 'number');
+              if (codes.length) console.warn('WhatsApp delivery failed', { codes });
+            }
             await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${id}, 0))`;
             await transaction.$executeRaw`INSERT INTO "DeliveryStatus" ("whatsappId", status, rank)
               VALUES (${id}, ${status}, ${rank}) ON CONFLICT ("whatsappId")
@@ -356,7 +360,7 @@ class InboxController {
     return messages.reverse().map(({ audioMediaId, audioMimeType, attachmentId, attachmentType, attachmentMimeType, attachmentFilename, ...message }) => ({
       ...message,
       status: message.status === 'pending' && +message.createdAt < staleBefore ? 'unconfirmed' : message.status,
-      ...(audioMediaId && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
+      ...(audioMediaId && message.status !== 'failed' && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
       ...(isAttachmentKind(attachmentType) ? { attachment: {
         kind: attachmentType, filename: attachmentFilename, available: Boolean(attachmentId && +message.createdAt >= mediaCutoff)
       } } : {})
