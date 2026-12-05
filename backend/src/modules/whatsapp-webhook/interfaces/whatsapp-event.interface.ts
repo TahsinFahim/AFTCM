@@ -11,4 +11,4 @@ export type WhatsAppEvent = {
     statuses?: { id: string; status: string; errors?: { code?: number }[] }[];
   } }[] }[];
 };
-export type IncomingAttachment = { id?: string; mime_type?: string; filename?: string; caption?: string };
+type IncomingAttachment = { id?: string; mime_type?: string; filename?: string; caption?: string };
