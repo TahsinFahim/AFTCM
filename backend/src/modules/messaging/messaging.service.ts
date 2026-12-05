@@ -1,0 +1,123 @@
+import { Injectable, BadGatewayException, BadRequestException, ConflictException, ForbiddenException } from '@nestjs/common';
+import type { Request } from 'express';
+import { PrismaService } from '../../database/prisma.service.js';
+import { AuthService } from '../auth/auth.service.js';
+import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
+import { WhatsAppClient } from '../../integrations/whatsapp/whatsapp.client.js';
+import { whatsappConfig } from '../../config/env.config.js';
+import { requireJson } from '../../common/http/require-json.js';
+import { cutoff, day } from '../../config/retention.config.js';
+import { isAttachmentKind } from '../../integrations/whatsapp/media-format.js';
+import type { TextReplyDto } from './dto/text-reply.dto.js';
+import type { AttachmentReplyDto } from './dto/attachment-reply.dto.js';
+import type { Upload } from './interfaces/outbound-message.interface.js';
+import type { WhatsAppUpload, WhatsAppSendResult } from '../../integrations/whatsapp/interfaces/whatsapp-api.interface.js';
+import { validateAttachment } from './attachment.js';
+
+@Injectable()
+export class MessagingService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly auth: AuthService,
+    private readonly workflow: ChatWorkflowService,
+    private readonly whatsapp: WhatsAppClient
+  ) {}
+
+  async reply(request: Request, contact: string, body: TextReplyDto) {
+    requireJson(request);
+    const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    if (!text || text.length > 4096) throw new BadRequestException('Enter a valid reply.');
+    return this.submitReply(request, contact, body?.id, text, body?.replyToId);
+  }
+
+  async sendAttachment(request: Request, contact: string, id: AttachmentReplyDto["id"],
+    voice: AttachmentReplyDto["voice"], replyToId: AttachmentReplyDto["replyToId"], file: Upload | undefined) {
+    if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();
+    const attachment = validateAttachment(file);
+    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, replyToId, {
+      ...attachment, voice: voice === 'true' && attachment.mime === 'audio/ogg'
+    });
+  }
+
+  private async submitReply(request: Request, contact: string, id: unknown, text: string, replyToId: unknown,
+    attachment?: ReturnType<typeof validateAttachment> & { voice: boolean }) {
+    const user = await this.auth.currentUser(request);
+    if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
+    const last = await this.prisma.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
+    if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
+    if (replyToId !== undefined && (typeof replyToId !== 'string' || !replyToId || replyToId.length > 100)) {
+      throw new BadRequestException('Invalid quoted message.');
+    }
+    const quoted = typeof replyToId === 'string' ? await this.prisma.message.findFirst({
+      where: { id: replyToId, contact, createdAt: { gte: cutoff() } },
+      select: { id: true, whatsappId: true }
+    }) : null;
+    if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
+    const { version, phoneId, token } = whatsappConfig();
+    if (!version || !phoneId || !token) throw new BadGatewayException('WhatsApp API configuration is missing.');
+    const previewAttachment = attachment && isAttachmentKind(attachment.type) ? attachment : undefined;
+    const accepted = await this.prisma.$transaction(async transaction => {
+      await this.workflow.requireReplyPermission(transaction, contact, user);
+      return transaction.message.createMany({ skipDuplicates: true, data: {
+        id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id,
+        attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename
+      } });
+    });
+    if (!accepted.count) {
+      if (!attachment) return { id };
+      const existing = await this.prisma.message.findFirst({ where: { id, contact, senderId: user.id }, select: { status: true } });
+      if (!existing) throw new ConflictException('Upload ID already in use.');
+      return { id, status: existing.status };
+    }
+    let status = 'unconfirmed';
+    let whatsappId: string | undefined;
+    let audioMediaId: string | undefined;
+    let attachmentId: string | undefined;
+    let attemptedSend = false;
+    try {
+      let payload: object = { type: 'text', text: { body: text } };
+      if (attachment) {
+        const data = new FormData();
+        data.set('messaging_product', 'whatsapp');
+        data.set('file', new Blob([Uint8Array.from(attachment.file.buffer)], { type: attachment.mime }), attachment.filename);
+        const upload = await this.whatsapp.upload({ version, phoneId, token }, data);
+        if (!upload.ok) throw new Error('Media upload failed');
+        const { id: mediaId } = await upload.json() as WhatsAppUpload;
+        if (typeof mediaId !== 'string' || !/^\d{1,40}$/.test(mediaId)) throw new Error('Invalid media ID');
+        if (attachment.type === 'audio') audioMediaId = mediaId;
+        else attachmentId = mediaId;
+        payload = { type: attachment.type, [attachment.type]: {
+          id: mediaId,
+          ...(attachment.type === 'document' ? { filename: attachment.filename } : {}),
+          ...(attachment.voice ? { voice: true } : {})
+        } };
+      }
+      attemptedSend = true;
+      const response = await this.whatsapp.send({ version, phoneId, token }, {
+        messaging_product: "whatsapp", to: contact, ...payload,
+        ...(quoted?.whatsappId ? { context: { message_id: quoted.whatsappId } } : {})
+      });
+      if (response.ok) {
+        const result = await response.json() as WhatsAppSendResult;
+        whatsappId = result.messages?.[0]?.id;
+        if (whatsappId) status = 'accepted';
+      } else if (response.status < 500) {
+        status = 'failed';
+      }
+    } catch {
+      if (!attemptedSend) status = 'failed';
+    }
+    await this.prisma.$transaction(async transaction => {
+      if (whatsappId) await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${whatsappId}, 0))`;
+      await transaction.message.update({ where: { id }, data: {
+        whatsappId, status, attachmentId, audioMediaId, audioMimeType: audioMediaId ? attachment?.mime : undefined
+      } });
+      if (whatsappId) {
+        await transaction.$executeRaw`UPDATE "Message" SET status = d.status FROM "DeliveryStatus" d
+          WHERE "Message".id = ${id} AND d."whatsappId" = ${whatsappId}`;
+      }
+    });
+    return attachment ? { id, status } : { id };
+  }
+
+}
