@@ -46,6 +46,8 @@ model Session {
   userId    String
   expiresAt DateTime
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([expiresAt])
 }
 
 model Message {
@@ -79,6 +81,8 @@ model DeliveryStatus {
   status     String
   rank       Int
   updatedAt  DateTime @default(now())
+
+  @@index([updatedAt])
 }
 model QuickReply {
   shortcut String @id @db.VarChar(32)

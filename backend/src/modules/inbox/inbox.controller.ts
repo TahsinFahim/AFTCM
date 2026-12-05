@@ -10,13 +10,14 @@ export class InboxController {
   constructor(private readonly service: InboxService) {}
 
   @Get('api/chats')
-  chats(@Req() request: Request, @Query("scope") scope?: ListChatsDto["scope"]) {
-    return this.service.chats(request, scope);
+  chats(@Req() request: Request, @Query("scope") scope?: ListChatsDto["scope"], @Query() query?: Record<string, unknown>) {
+    return this.service.chats(request, scope, query);
   }
 
   @Get('api/chats/:contact')
-  chat(@Req() request: Request, @Param("contact") contact: string, @Query("q") query?: SearchChatDto["q"]) {
-    return this.service.chat(request, contact, query);
+  chat(@Req() request: Request, @Param("contact") contact: string, @Query("q") query?: SearchChatDto["q"],
+    @Query("paged") paged?: string, @Query("before") before?: string) {
+    return this.service.chat(request, contact, query, paged === '1', before);
   }
 
   @Post('api/chats/:contact/seen')
