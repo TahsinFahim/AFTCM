@@ -55,6 +55,7 @@ export class MediaService {
     const cancel = () => controller.abort();
     response.once('close', cancel);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+    const previewPdf = kind === 'document' && request.query.preview === 'pdf';
     try {
       const { file, mimeType } = await this.whatsapp.download({ version, phoneId, token }, id, request.get("range"), signal);
       if (file.status === 416) {
@@ -65,8 +66,16 @@ export class MediaService {
         return;
       }
       const types = [file.headers.get('content-type'), mimeType, storedMime];
+      const upstreamType = file.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+      const metadataType = mimeType?.split(';', 1)[0].trim().toLowerCase();
+      const verifiedPdf = upstreamType === 'application/pdf' ||
+        ((!upstreamType || upstreamType === 'application/octet-stream') && metadataType === 'application/pdf');
+      if (previewPdf && file.ok && !verifiedPdf) {
+        await file.body?.cancel();
+        throw new NotFoundException('PDF preview unavailable.');
+      }
       const type = kind === 'audio' ? types.map(audioType).find(Boolean) :
-        kind === 'document' ? 'application/octet-stream' :
+        kind === 'document' ? previewPdf ? 'application/pdf' : 'application/octet-stream' :
           types.map(value => value?.split(';', 1)[0].trim().toLowerCase()).find(value =>
             kind === 'image' ? value === 'image/jpeg' || value === 'image/png' : value === 'video/mp4');
       if (!file.ok || !file.body || !type) {
@@ -79,7 +88,7 @@ export class MediaService {
       if (kind === 'document') {
         const name = encodeURIComponent(safeFilename(filename, 'Attachment')).replace(/['()*]/g,
           character => '%' + character.charCodeAt(0).toString(16));
-        response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${name}`);
+        response.setHeader('Content-Disposition', `${previewPdf ? 'inline' : 'attachment'}; filename*=UTF-8''${name}`);
       }
       for (const name of ['content-range', 'accept-ranges', 'content-length']) {
         const value = file.headers.get(name);

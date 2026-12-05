@@ -167,6 +167,8 @@ export class InboxService {
       ...(audioMediaId && message.status !== 'failed' && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
       ...(isAttachmentKind(attachmentType) ? { attachment: {
         kind: attachmentType, filename: attachmentFilename,
+        ...(attachmentType === 'document' && attachmentMimeType?.split(';', 1)[0].trim().toLowerCase() === 'application/pdf'
+          ? { preview: 'pdf' } : {}),
         available: Boolean(attachmentId && message.status !== 'failed' && +message.createdAt >= mediaCutoff)
       } } : {})
     }));
