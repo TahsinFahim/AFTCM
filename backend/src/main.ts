@@ -207,10 +207,18 @@ class InboxController {
   @Get('api/chats')
   async chats(@Req() request: Request) {
     await currentUser(request);
-    return db.$queryRaw`SELECT * FROM (
+    const retainedSince = cutoff();
+    return db.$queryRaw`SELECT latest.*, incoming.id AS "latestIncomingId"
+    FROM (
       SELECT DISTINCT ON (contact) contact, "contactName", body, "createdAt"
-      FROM "Message" WHERE "createdAt" >= ${cutoff()} ORDER BY contact, "createdAt" DESC, id DESC
-    ) latest ORDER BY "createdAt" DESC`;
+      FROM "Message" WHERE "createdAt" >= ${retainedSince} ORDER BY contact, "createdAt" DESC, id DESC
+    ) latest
+    LEFT JOIN LATERAL (
+      SELECT id FROM "Message"
+      WHERE contact = latest.contact AND incoming AND "createdAt" >= ${retainedSince}
+      ORDER BY "createdAt" DESC, id DESC LIMIT 1
+    ) incoming ON true
+    ORDER BY latest."createdAt" DESC`;
   }
 
   @Get('api/reports')
