@@ -9,7 +9,8 @@ export class ReportsController {
 
   @Get('api/reports')
   @UseGuards(AdminGuard)
-  reports(@Query("from") from: ReportQueryDto["from"], @Query("to") to: ReportQueryDto["to"]) {
-    return this.service.reports(from, to);
+  reports(@Query("from") from: ReportQueryDto["from"], @Query("to") to: ReportQueryDto["to"],
+    @Query('channel') channel?: string) {
+    return this.service.reports(from, to, channel);
   }
 }

@@ -109,6 +109,23 @@ The inbox counts distinct delivered webhook events with Meta pricing metadata. F
 
 ## Webhook and operations
 
+### Messenger setup
+
+In the backend Vercel project's Production environment, set `MESSENGER_PAGE_ID`,
+`MESSENGER_PAGE_ACCESS_TOKEN`, and a random `MESSENGER_WEBHOOK_VERIFY_TOKEN`.
+The signing secret defaults to `WA_APP_SECRET` when both channels use the same Meta app.
+Set `MESSENGER_APP_SECRET` for a separate Messenger app. The Graph version defaults to
+`WA_GRAPH_VERSION` and can be set with `MESSENGER_GRAPH_VERSION`.
+
+After deploying, configure the Messenger callback at `/webhooks/messenger` on the
+public backend. Use the same verify token and subscribe the configured Page to the
+`messages` field. Test within the standard 24-hour reply window.
+
+Messenger conversations use an opaque channel-prefixed contact key scoped to the Page.
+The chat and report list APIs accept `channel=whatsapp` or `channel=messenger`. Omit the
+parameter for both. Messenger supports plain text replies and shows a placeholder for
+incoming attachments. Delivery/read receipts and historical imports are outside this version.
+
 Use the direct backend URL for these routes.
 
 | Method and path | Caller and behavior |

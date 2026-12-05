@@ -13,6 +13,8 @@ import type { AttachmentReplyDto } from './dto/attachment-reply.dto.js';
 import type { Upload } from './interfaces/outbound-message.interface.js';
 import type { WhatsAppUpload, WhatsAppSendResult } from '../../integrations/whatsapp/interfaces/whatsapp-api.interface.js';
 import { validateAttachment } from './attachment.js';
+import { MessengerService } from '../messenger/messenger.service.js';
+import { messengerRecipient } from '../messenger/messenger-contact.js';
 
 @Injectable()
 export class MessagingService {
@@ -20,7 +22,8 @@ export class MessagingService {
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
     private readonly workflow: ChatWorkflowService,
-    private readonly whatsapp: WhatsAppClient
+    private readonly whatsapp: WhatsAppClient,
+    private readonly messenger: MessengerService
   ) {}
 
   async reply(request: Request, contact: string, body: TextReplyDto) {
@@ -47,6 +50,10 @@ export class MessagingService {
     attachment?: ReturnType<typeof validateAttachment> & { voice: boolean; batchId?: string }) {
     const user = await this.auth.currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
+    const messenger = messengerRecipient(contact);
+    if (messenger && (attachment || replyToId !== undefined || text.length > 2000)) {
+      throw new BadRequestException('Messenger supports plain text replies up to 2,000 characters.');
+    }
     const last = await this.prisma.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
     if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
     if (replyToId !== undefined && (typeof replyToId !== 'string' || !replyToId || replyToId.length > 100)) {
@@ -58,7 +65,9 @@ export class MessagingService {
     }) : null;
     if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
     const { version, phoneId, token } = whatsappConfig();
-    if (!version || !phoneId || !token) throw new BadGatewayException('WhatsApp API configuration is missing.');
+    const sendMessenger = messenger && this.messenger.senderFor(messenger.pageId);
+    const whatsapp = version && phoneId && token ? { version, phoneId, token } : undefined;
+    if (!sendMessenger && !whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');
     const previewAttachment = attachment && isAttachmentKind(attachment.type) ? attachment : undefined;
     const accepted = await this.prisma.$transaction(async transaction => {
       await this.workflow.requireReplyPermission(transaction, contact, user);
@@ -69,11 +78,28 @@ export class MessagingService {
       } });
     });
     if (!accepted.count) {
-      if (!attachment) return { id };
+      if (!attachment && !messenger) return { id };
       const existing = await this.prisma.message.findFirst({ where: { id, contact, senderId: user.id }, select: { status: true } });
       if (!existing) throw new ConflictException('Upload ID already in use.');
       return { id, status: existing.status };
     }
+    if (messenger && sendMessenger) {
+      let status = 'unconfirmed';
+      try {
+        const response = await sendMessenger(messenger.recipientId, text);
+        if (response.ok) {
+          const result = await response.json() as { message_id?: string };
+          if (result.message_id) status = 'sent';
+        } else if (response.status < 500) {
+          status = 'failed';
+        }
+      } catch {
+        // A network error leaves delivery uncertain. Do not automatically send again.
+      }
+      await this.prisma.message.update({ where: { id }, data: { status } });
+      return { id, status };
+    }
+    if (!whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');
     let status = 'unconfirmed';
     let whatsappId: string | undefined;
     let audioMediaId: string | undefined;
@@ -85,7 +111,7 @@ export class MessagingService {
         const data = new FormData();
         data.set('messaging_product', 'whatsapp');
         data.set('file', new Blob([Uint8Array.from(attachment.file.buffer)], { type: attachment.mime }), attachment.filename);
-        const upload = await this.whatsapp.upload({ version, phoneId, token }, data);
+        const upload = await this.whatsapp.upload(whatsapp, data);
         if (!upload.ok) throw new Error('Media upload failed');
         const { id: mediaId } = await upload.json() as WhatsAppUpload;
         if (typeof mediaId !== 'string' || !/^\d{1,40}$/.test(mediaId)) throw new Error('Invalid media ID');
@@ -98,7 +124,7 @@ export class MessagingService {
         } };
       }
       attemptedSend = true;
-      const response = await this.whatsapp.send({ version, phoneId, token }, {
+      const response = await this.whatsapp.send(whatsapp, {
         messaging_product: "whatsapp", to: contact, ...payload,
         ...(quoted?.whatsappId ? { context: { message_id: quoted.whatsappId } } : {})
       });

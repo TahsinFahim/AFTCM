@@ -9,6 +9,7 @@ import { isAttachmentKind } from '../../integrations/whatsapp/media-format.js';
 import type { ChatSummary } from './interfaces/chat-summary.interface.js';
 import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface.js';
 import { decodeCursor, encodeCursor } from './inbox-cursor.js';
+import { messengerContactPrefix } from '../messenger/messenger-contact.js';
 
 type ConversationCounts = { mine: number; unassigned: number; all: number; unread: number; assignedUnread: number };
 type JsonChatSummary = Omit<ChatSummary, 'createdAt' | 'latestIncomingAt' | 'resolvedAt'> & {
@@ -58,11 +59,15 @@ export class InboxService {
     const allAssigned = scope === 'assigned';
     if (allAssigned && !user.admin) throw new ForbiddenException();
     const paged = options?.paged === '1';
+    const channel = options?.channel;
+    const messenger = Prisma.sql`starts_with(contact, ${messengerContactPrefix})`;
+    const channelFilter = channel === 'messenger' ? messenger
+      : channel === 'whatsapp' ? Prisma.sql`NOT ${messenger}` : Prisma.sql`TRUE`;
     const visible = Prisma.sql`("assignedToId" IS NULL OR "assignedToId" = ${user.id})`;
     const assigned = user.admin ? Prisma.sql`"assignedToId" IS NOT NULL` : Prisma.sql`FALSE`;
     const rows = this.conversationRows(user);
     if (!paged) {
-      return this.prisma.$queryRaw<ChatSummary[]>`SELECT * FROM (${rows}) chats WHERE ${allAssigned ? assigned : visible}
+      return this.prisma.$queryRaw<ChatSummary[]>`SELECT * FROM (${rows}) chats WHERE ${allAssigned ? assigned : visible} AND ${channelFilter}
         ORDER BY "createdAt" DESC, contact DESC`;
     }
 
@@ -80,7 +85,7 @@ export class InboxService {
       : filter === 'Unread' ? Prisma.sql`${open} AND ${unread}` : open;
     const firstPage = !before;
     const [page] = await this.prisma.$queryRaw<{ items: JsonChatSummary[]; selected: JsonChatSummary | null; counts: ConversationCounts | null }[]>`
-      WITH chats AS (${rows}), page AS (
+      WITH chats AS (SELECT * FROM (${rows}) available WHERE ${channelFilter}), page AS (
         SELECT * FROM chats
         WHERE ${allAssigned ? assigned : Prisma.sql`${visible} AND ${filterSql}`}
           AND strpos(lower(concat_ws(' ', "contactName", contact, body)), ${search}) > 0

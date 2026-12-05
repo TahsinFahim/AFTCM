@@ -2,12 +2,13 @@ import { Injectable, BadRequestException } from '@nestjs/common';
 import { PrismaService } from '../../database/prisma.service.js';
 import { cutoff, day } from '../../config/retention.config.js';
 import type { ReportSummary } from './interfaces/report-summary.interface.js';
+import { messengerContactPrefix } from '../messenger/messenger-contact.js';
 
 @Injectable()
 export class ReportsService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async reports(from: unknown, to: unknown): Promise<ReportSummary> {
+  async reports(from: unknown, to: unknown, channel?: string): Promise<ReportSummary> {
     function parseDate(value: unknown) {
       if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
       const date = new Date(value + 'T00:00:00.000Z');
@@ -21,7 +22,11 @@ export class ReportsService {
 
     const groups = await this.prisma.message.groupBy({
       by: ['incoming', 'status', 'senderId'],
-      where: { createdAt: { gte: new Date(Math.max(+start, +cutoff())), lt: new Date(+end + day) } },
+      where: {
+        createdAt: { gte: new Date(Math.max(+start, +cutoff())), lt: new Date(+end + day) },
+        ...(channel === 'messenger' ? { contact: { startsWith: messengerContactPrefix } }
+          : channel === 'whatsapp' ? { NOT: { contact: { startsWith: messengerContactPrefix } } } : {})
+      },
       _count: { _all: true }
     });
     const summary = { incoming: 0, outgoing: 0, delivered: 0, failed: 0 };
