@@ -213,6 +213,51 @@ class InboxController {
     ) latest ORDER BY "createdAt" DESC`;
   }
 
+  @Get('api/reports')
+  async reports(@Req() request: Request, @Query('from') from: unknown, @Query('to') to: unknown) {
+    await administrator(request);
+    function parseDate(value: unknown) {
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return undefined;
+      const date = new Date(value + 'T00:00:00.000Z');
+      return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value ? date : undefined;
+    }
+    const start = parseDate(from);
+    const end = parseDate(to);
+    if (!start || !end || end < start || +end - +start >= 20 * day) {
+      throw new BadRequestException('Select a valid date range of up to 20 days.');
+    }
+
+    const groups = await db.message.groupBy({
+      by: ['incoming', 'status', 'senderId'],
+      where: { createdAt: { gte: new Date(Math.max(+start, +cutoff())), lt: new Date(+end + day) } },
+      _count: { _all: true }
+    });
+    const summary = { incoming: 0, outgoing: 0, delivered: 0, failed: 0 };
+    const counts = new Map<string, number>();
+    for (const group of groups) {
+      const count = group._count._all;
+      if (group.incoming) {
+        summary.incoming += count;
+        continue;
+      }
+      summary.outgoing += count;
+      if (group.status === 'delivered' || group.status === 'read') summary.delivered += count;
+      if (group.status === 'failed') summary.failed += count;
+      if (['accepted', 'sent', 'delivered', 'read'].includes(group.status) && group.senderId) {
+        counts.set(group.senderId, (counts.get(group.senderId) ?? 0) + count);
+      }
+    }
+    const staff = await db.user.findMany({
+      where: { id: { in: [...counts.keys()] } },
+      select: { id: true, name: true, email: true }
+    });
+    return {
+      summary,
+      staff: staff.map(member => ({ ...member, replies: counts.get(member.id) ?? 0 }))
+        .sort((a, b) => b.replies - a.replies || a.name.localeCompare(b.name))
+    };
+  }
+
   @Get('api/chats/:contact')
   async chat(@Req() request: Request, @Param('contact') contact: string) {
     await currentUser(request);
