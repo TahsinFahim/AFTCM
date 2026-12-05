@@ -32,6 +32,8 @@ model Message {
   contact      String
   contactName  String?
   body         String
+  audioMediaId String?
+  audioMimeType String?
   incoming     Boolean
   status       String
   createdAt    DateTime @default(now())

@@ -1,10 +1,13 @@
 import 'reflect-metadata';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import { pathToFileURL } from 'node:url';
 import {
   BadGatewayException, BadRequestException, Body, ConflictException, Controller, ForbiddenException,
-  Get, HttpCode, Module, Param, Patch, Post, Query, Req, Res, ServiceUnavailableException, UnauthorizedException
+  Get, HttpCode, Module, NotFoundException, Param, Patch, Post, Query, Req, Res, ServiceUnavailableException, UnauthorizedException
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Prisma, PrismaClient } from '../generated/prisma/index.js';
@@ -63,11 +66,21 @@ type WhatsAppEvent = {
   entry?: { changes?: { field?: string; value?: {
     metadata?: { phone_number_id?: string };
     contacts?: { wa_id?: string; user_id?: string; profile?: { name?: string } }[];
-    messages?: { id: string; from?: string; from_user_id?: string; timestamp: string; type: string; text?: { body?: string } }[];
+    messages?: {
+      id: string; from?: string; from_user_id?: string; timestamp: string; type: string;
+      text?: { body?: string }; audio?: { id?: string; mime_type?: string };
+    }[];
     statuses?: { id: string; status: string }[];
   } }[] }[];
 };
 const statusRanks: Record<string, number> = { sent: 1, failed: 2, delivered: 3, read: 4 };
+const audioTypes = new Set(['audio/aac', 'audio/amr', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
+const audioRetention = 7 * day;
+
+function audioType(value: string | null | undefined) {
+  const type = value?.split(';', 1)[0].trim().toLowerCase();
+  return type && audioTypes.has(type) ? type : undefined;
+}
 
 @Controller()
 class InboxController {
@@ -113,8 +126,11 @@ class InboxController {
             const createdAt = new Date(Number(message.timestamp) * 1000);
             if (!message.id || !contact || !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
             const profile = value.contacts?.find(item => item.wa_id === contact || item.user_id === contact)?.profile;
+            const audio = message.type === 'audio' ? message.audio : undefined;
             await transaction.message.createMany({ skipDuplicates: true, data: {
               whatsappId: message.id, contact, contactName: profile?.name, body: message.text?.body ?? `[${message.type}]`,
+              audioMediaId: typeof audio?.id === 'string' && /^\d{1,40}$/.test(audio.id) ? audio.id : undefined,
+              audioMimeType: typeof audio?.mime_type === 'string' ? audioType(audio.mime_type) : undefined,
               incoming: true, status: 'received', createdAt
             } });
           }
@@ -275,11 +291,74 @@ class InboxController {
       include: { sender: { select: { name: true } } }
     });
     const staleBefore = Date.now() - pendingTimeout;
-    return messages.reverse().map(message =>
-      message.status === 'pending' && +message.createdAt < staleBefore
-        ? { ...message, status: 'unconfirmed' }
-        : message
-    );
+    const audioCutoff = Date.now() - audioRetention;
+    return messages.reverse().map(({ audioMediaId, audioMimeType, ...message }) => ({
+      ...message,
+      status: message.status === 'pending' && +message.createdAt < staleBefore ? 'unconfirmed' : message.status,
+      ...(audioMediaId && +message.createdAt >= audioCutoff ? { audioAvailable: true } : {})
+    }));
+  }
+
+  @Get('api/messages/:id/audio')
+  async playAudio(@Req() request: Request, @Param('id') id: string, @Res() response: Response) {
+    response.setHeader('Cache-Control', 'private, no-store');
+    await currentUser(request);
+    const message = await db.message.findFirst({
+      where: { id, incoming: true, createdAt: { gte: new Date(Date.now() - audioRetention) } },
+      select: { audioMediaId: true, audioMimeType: true }
+    });
+    if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
+
+    const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
+    if (!version || !phoneId || !token) throw new ServiceUnavailableException('Audio playback unavailable.');
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    response.once('close', cancel);
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
+    const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+    try {
+      const metadataUrl = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(message.audioMediaId)}`);
+      metadataUrl.searchParams.set('phone_number_id', phoneId);
+      const metadata = await fetch(metadataUrl, { headers, signal, redirect: 'error' });
+      if (metadata.status === 404) throw new NotFoundException('Audio unavailable.');
+      if (!metadata.ok) throw new BadGatewayException('Could not load audio.');
+      const { url, mime_type: mimeType } = await metadata.json() as { url: string; mime_type?: string };
+      const downloadUrl = new URL(url);
+      if (downloadUrl.origin !== 'https://lookaside.fbsbx.com' || downloadUrl.username || downloadUrl.password) {
+        throw new BadGatewayException('Invalid audio download URL.');
+      }
+
+      const range = request.get('range');
+      if (range && /^bytes=(?:\d+-\d*|-\d+)$/.test(range)) headers.Range = range;
+      const file = await fetch(downloadUrl, { headers, signal, redirect: 'error' });
+      if (file.status === 416) {
+        const contentRange = file.headers.get('content-range');
+        if (contentRange) response.setHeader('Content-Range', contentRange);
+        await file.body?.cancel();
+        response.status(416).end();
+        return;
+      }
+      const type = audioType(file.headers.get('content-type')) || audioType(mimeType) || audioType(message.audioMimeType);
+      if (!file.ok || !file.body || !type) {
+        await file.body?.cancel();
+        throw new BadGatewayException('Could not load audio.');
+      }
+      response.status(file.status);
+      response.setHeader('Content-Type', type);
+      response.setHeader('X-Content-Type-Options', 'nosniff');
+      for (const name of ['content-range', 'accept-ranges', 'content-length']) {
+        const value = file.headers.get(name);
+        if (value && (name !== 'content-length' || !file.headers.has('content-encoding'))) response.setHeader(name, value);
+      }
+      await pipeline(Readable.fromWeb(file.body as unknown as NodeReadableStream), response);
+    } catch (error) {
+      if (response.destroyed) return;
+      if (response.headersSent) response.destroy();
+      else if (error instanceof NotFoundException || error instanceof BadGatewayException) throw error;
+      else throw new BadGatewayException('Could not load audio.');
+    } finally {
+      response.off('close', cancel);
+    }
   }
 
   @Post('api/chats/:contact')
