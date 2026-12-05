@@ -408,17 +408,19 @@ class InboxController {
 
   @Post('api/chats/:contact/attachment')
   @UseInterceptors(FileInterceptor('file', {
-    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 1, fieldSize: 64 }
+    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 2, fieldSize: 64 }
   }))
   async sendAttachment(@Req() request: Request, @Param('contact') contact: string, @Body('id') id: unknown,
-    @UploadedFile() file: Upload | undefined) {
+    @Body('voice') voice: unknown, @UploadedFile() file: Upload | undefined) {
     if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();
     const attachment = validateAttachment(file);
-    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, attachment);
+    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, {
+      ...attachment, voice: voice === 'true' && attachment.mime === 'audio/ogg'
+    });
   }
 
   private async submitReply(request: Request, contact: string, id: unknown, text: string,
-    attachment?: ReturnType<typeof validateAttachment>) {
+    attachment?: ReturnType<typeof validateAttachment> & { voice: boolean }) {
     const user = await currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const last = await db.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
@@ -454,7 +456,9 @@ class InboxController {
         if (typeof mediaId !== 'string' || !/^\d{1,40}$/.test(mediaId)) throw new Error('Invalid media ID');
         if (attachment.type === 'audio') audioMediaId = mediaId;
         payload = { type: attachment.type, [attachment.type]: {
-          id: mediaId, ...(attachment.type === 'document' ? { filename: attachment.filename } : {})
+          id: mediaId,
+          ...(attachment.type === 'document' ? { filename: attachment.filename } : {}),
+          ...(attachment.voice ? { voice: true } : {})
         } };
       }
       attemptedSend = true;
