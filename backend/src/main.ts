@@ -1,12 +1,14 @@
 import 'reflect-metadata';
 import { createHash, createHmac, randomBytes, scryptSync, timingSafeEqual } from 'node:crypto';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import {
   BadGatewayException, BadRequestException, Body, ConflictException, Controller, ForbiddenException,
-  Get, HttpCode, Module, Param, Patch, Post, Query, Req, Res, UnauthorizedException
+  Get, HttpCode, Module, Param, Patch, Post, Query, Req, Res, ServiceUnavailableException, UnauthorizedException
 } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import { Prisma, PrismaClient } from '../generated/prisma/index.js';
-import type { Request, Response } from 'express';
+import type { Express, Request, Response } from 'express';
 
 const db = new PrismaClient();
 const day = 86_400_000;
@@ -138,6 +140,14 @@ class InboxController {
   async login(@Req() request: Request, @Body() body: Parameters<typeof credentials>[0], @Res({ passthrough: true }) response: Response) {
     requireJson(request);
     const { email, password } = credentials(body);
+    if (email === process.env.ADMIN_EMAIL?.trim().toLowerCase()) {
+      try {
+        await ensureAdmin();
+      } catch (error) {
+        logFailure('Administrator setup failed', error);
+        throw new ServiceUnavailableException('Administrator setup is unavailable.');
+      }
+    }
     const account = await db.user.findUnique({ where: { email } });
     const expected = account?.passwordHash ?? ('0'.repeat(32) + ':' + '0'.repeat(128));
     if (!equal(passwordHash(password, expected.split(':')[0]), expected) || !account?.active) throw new UnauthorizedException('Invalid login');
@@ -280,28 +290,74 @@ async function prune() {
   ]);
 }
 
-async function bootstrap() {
-  if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL in .env.');
+async function createAdmin() {
   const { ADMIN_EMAIL, ADMIN_PASSWORD } = process.env;
-  if (ADMIN_EMAIL || ADMIN_PASSWORD) {
-    const { email, password } = credentials({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD });
-    await db.user.upsert({
-      where: { email }, update: {}, create: { email, name: 'Admin', passwordHash: passwordHash(password), admin: true }
-    });
-  }
-  const runsOnVercel = process.env.VERCEL === '1';
-  if (!runsOnVercel) await prune();
-  const app = await NestFactory.create(AppModule, { rawBody: true });
-  app.enableShutdownHooks();
+  if (!ADMIN_EMAIL && !ADMIN_PASSWORD) return;
+  const { email, password } = credentials({ email: ADMIN_EMAIL, password: ADMIN_PASSWORD });
+  await db.user.upsert({
+    where: { email }, update: {}, create: { email, name: 'Admin', passwordHash: passwordHash(password), admin: true }
+  });
+}
+
+let adminSetup: Promise<void> | undefined;
+function ensureAdmin() {
+  return adminSetup ??= createAdmin().catch(error => {
+    adminSetup = undefined;
+    throw error;
+  });
+}
+
+function logFailure(operation: string, error: unknown) {
+  let reason = 'unexpected error';
+  if (!process.env.DATABASE_URL) reason = 'DATABASE_URL is missing';
+  else if (error instanceof BadRequestException) reason = 'invalid administrator bootstrap credentials';
+  else if (error instanceof Prisma.PrismaClientKnownRequestError) reason = error.code;
+  else if (error instanceof Prisma.PrismaClientInitializationError) reason = error.errorCode ?? 'Prisma initialization failed';
+  console.error(`${operation}: ${reason}`);
+}
+
+async function createApp() {
+  const app = await NestFactory.create(AppModule, { rawBody: true, abortOnError: false });
   app.getHttpAdapter().getInstance().disable('x-powered-by');
-  await app.listen(Number(process.env.PORT ?? 3001), process.env.HOST ?? (runsOnVercel ? '0.0.0.0' : '127.0.0.1'));
-  if (!runsOnVercel) {
-    setInterval(() => { void prune().catch(() => console.error('Could not prune inbox data.')); }, 60_000).unref();
+  return app;
+}
+
+async function initializeHandler(): Promise<Express> {
+  const app = await createApp();
+  await app.init();
+  return app.getHttpAdapter().getInstance();
+}
+
+let handler: ReturnType<typeof initializeHandler> | undefined;
+export default async function handleRequest(request: IncomingMessage, response: ServerResponse) {
+  handler ??= initializeHandler().catch(error => {
+    handler = undefined;
+    throw error;
+  });
+  try {
+    const dispatch = await handler;
+    dispatch(request, response);
+  } catch (error) {
+    logFailure('Inbox HTTP handler failed', error);
+    if (!response.headersSent) response.writeHead(503);
+    if (!response.writableEnded) response.end();
   }
 }
 
-bootstrap().catch(async () => {
-  console.error('Inbox API failed to start. Check PostgreSQL connectivity, migrations and bootstrap configuration.');
-  await db.$disconnect();
-  process.exitCode = 1;
-});
+async function bootstrap() {
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is missing');
+  await ensureAdmin();
+  await prune();
+  const app = await createApp();
+  app.enableShutdownHooks();
+  await app.listen(Number(process.env.PORT ?? 3001), process.env.HOST ?? '127.0.0.1');
+  setInterval(() => { void prune().catch(error => logFailure('Inbox cleanup failed', error)); }, 60_000).unref();
+}
+
+if (process.env.VERCEL !== '1' && process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  void bootstrap().catch(async error => {
+    logFailure('Inbox API failed to start', error);
+    await db.$disconnect();
+    process.exitCode = 1;
+  });
+}
