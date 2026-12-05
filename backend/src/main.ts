@@ -54,6 +54,13 @@ async function administrator(request: Request) {
   if (!(await currentUser(request)).admin) throw new ForbiddenException();
 }
 
+async function requireVisibleChat(contact: string, userId: string) {
+  const workflow = await db.chatWorkflow.findUnique({ where: { contact }, select: { assignedToId: true } });
+  if (workflow?.assignedToId && workflow.assignedToId !== userId) {
+    throw new ForbiddenException('This conversation is assigned to another team member.');
+  }
+}
+
 async function lockChat(transaction: Prisma.TransactionClient, contact: string) {
   await transaction.chatWorkflow.createMany({ data: { contact }, skipDuplicates: true });
   const [workflow] = await transaction.$queryRaw<{ assignedToId: string | null; resolvedAt: Date | null }[]>`
@@ -331,6 +338,7 @@ class InboxController {
       WHERE contact = latest.contact AND incoming AND "createdAt" >= ${retainedSince}
         AND (seen."messageId" IS NULL OR ("createdAt", id) > (seen."messageAt", seen."messageId"))
     ) unread ON true
+    WHERE workflow."assignedToId" IS NULL OR workflow."assignedToId" = ${user.id}
     ORDER BY latest."createdAt" DESC`;
   }
 
@@ -340,7 +348,7 @@ class InboxController {
     requireJson(request);
     const user = await currentUser(request);
     const action = body?.action;
-    if (action !== 'claim' && action !== 'assign' && action !== 'resolve' && action !== 'reopen') {
+    if (action !== 'open' && action !== 'claim' && action !== 'assign' && action !== 'resolve' && action !== 'reopen') {
       throw new BadRequestException('Invalid conversation action.');
     }
     const assigneeId = action === 'claim' ? user.id : body?.assigneeId;
@@ -360,11 +368,14 @@ class InboxController {
       }
       const state = await lockChat(transaction, contact);
       let change: Prisma.ChatWorkflowUncheckedUpdateInput;
-      if (action === 'claim') {
-        if (state.resolvedAt) throw new ConflictException('Reopen this conversation before taking it.');
+      if (action === 'open' || action === 'claim') {
         if (state.assignedToId && state.assignedToId !== user.id) {
           throw new ConflictException('Another team member already owns this conversation.');
         }
+        if (action === 'open' && (state.resolvedAt || state.assignedToId === user.id)) {
+          return { ...state, assignedToName: state.assignedToId ? user.name : null };
+        }
+        if (state.resolvedAt) throw new ConflictException('Reopen this conversation before taking it.');
         change = { assignedToId: user.id };
       } else if (action === 'assign') {
         change = { assignedToId: typeof assigneeId === 'string' ? assigneeId : null };
@@ -372,7 +383,8 @@ class InboxController {
         if (!user.admin && state.assignedToId !== user.id && !(action === 'reopen' && !state.assignedToId)) {
           throw new ForbiddenException('Only the assigned team member or an administrator can change this status.');
         }
-        change = { resolvedAt: action === 'resolve' ? state.resolvedAt ?? new Date() : null };
+        change = action === 'resolve' ? { resolvedAt: state.resolvedAt ?? new Date() } :
+          { resolvedAt: null, assignedToId: state.assignedToId ?? user.id };
       }
       const updated = await transaction.chatWorkflow.update({
         where: { contact }, data: change, select: { assignedToId: true, resolvedAt: true, assignedTo: { select: { name: true } } }
@@ -387,6 +399,7 @@ class InboxController {
     requireJson(request);
     const user = await currentUser(request);
     if (typeof id !== 'string' || !id || id.length > 100) throw new BadRequestException('Invalid message.');
+    await requireVisibleChat(contact, user.id);
     const message = await db.message.findFirst({
       where: { id, contact, incoming: true, createdAt: { gte: cutoff() } },
       select: { id: true, createdAt: true }
@@ -445,7 +458,8 @@ class InboxController {
 
   @Get('api/chats/:contact')
   async chat(@Req() request: Request, @Param('contact') contact: string, @Query('q') query?: unknown) {
-    await currentUser(request);
+    const user = await currentUser(request);
+    await requireVisibleChat(contact, user.id);
     if (query !== undefined && (typeof query !== 'string' || query.length > 100)) throw new BadRequestException('Invalid search.');
     const term = typeof query === 'string' ? query.trim().replace(/[\\%_]/g, '\\$&') : '';
     const messages = await db.message.findMany({
@@ -475,24 +489,26 @@ class InboxController {
   @Get('api/messages/:id/audio')
   async playAudio(@Req() request: Request, @Param('id') id: string, @Res() response: Response) {
     response.setHeader('Cache-Control', 'private, no-store');
-    await currentUser(request);
+    const user = await currentUser(request);
     const message = await db.message.findFirst({
       where: { id, status: { not: 'failed' }, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
-      select: { audioMediaId: true, audioMimeType: true }
+      select: { contact: true, audioMediaId: true, audioMimeType: true }
     });
     if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
+    await requireVisibleChat(message.contact, user.id);
     return this.streamMedia(request, response, message.audioMediaId, 'audio', message.audioMimeType);
   }
 
   @Get('api/messages/:id/attachment')
   async openAttachment(@Req() request: Request, @Param('id') id: string, @Res() response: Response) {
     response.setHeader('Cache-Control', 'private, no-store');
-    await currentUser(request);
+    const user = await currentUser(request);
     const message = await db.message.findFirst({
       where: { id, status: { not: 'failed' }, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
-      select: { attachmentId: true, attachmentType: true, attachmentMimeType: true, attachmentFilename: true }
+      select: { contact: true, attachmentId: true, attachmentType: true, attachmentMimeType: true, attachmentFilename: true }
     });
     if (!message?.attachmentId || !isAttachmentKind(message.attachmentType)) throw new NotFoundException('Attachment unavailable.');
+    await requireVisibleChat(message.contact, user.id);
     return this.streamMedia(request, response, message.attachmentId, message.attachmentType, message.attachmentMimeType, message.attachmentFilename);
   }
 
