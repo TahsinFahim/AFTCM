@@ -80,3 +80,8 @@ model DeliveryStatus {
   rank       Int
   updatedAt  DateTime @default(now())
 }
+model QuickReply {
+  shortcut String @id @db.VarChar(32)
+  label    String @db.VarChar(80)
+  body     String
+}

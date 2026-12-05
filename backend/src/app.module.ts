@@ -8,6 +8,7 @@ import { MediaModule } from './modules/media/media.module.js';
 import { WhatsAppWebhookModule } from './modules/whatsapp-webhook/whatsapp-webhook.module.js';
 import { ReportsModule } from './modules/reports/reports.module.js';
 import { MaintenanceModule } from './modules/maintenance/maintenance.module.js';
+import { QuickRepliesModule } from './modules/quick-replies/quick-replies.module.js';
 
 @Module({
   imports: [
@@ -20,6 +21,7 @@ import { MaintenanceModule } from './modules/maintenance/maintenance.module.js';
     WhatsAppWebhookModule,
     ReportsModule,
     MaintenanceModule,
+    QuickRepliesModule,
   ]
 })
 export class AppModule {}
