@@ -18,6 +18,16 @@ model User {
   sessions     Session[]
   messages     Message[]
   conversationReads ConversationRead[]
+  assignedChats ChatWorkflow[]
+}
+
+model ChatWorkflow {
+  contact      String    @id
+  assignedToId String?
+  resolvedAt   DateTime?
+  assignedTo   User?     @relation(fields: [assignedToId], references: [id], onDelete: SetNull)
+
+  @@index([assignedToId])
 }
 
 model ConversationRead {

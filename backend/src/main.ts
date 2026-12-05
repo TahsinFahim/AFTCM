@@ -54,6 +54,18 @@ async function administrator(request: Request) {
   if (!(await currentUser(request)).admin) throw new ForbiddenException();
 }
 
+async function lockChat(transaction: Prisma.TransactionClient, contact: string) {
+  await transaction.chatWorkflow.createMany({ data: { contact }, skipDuplicates: true });
+  const [workflow] = await transaction.$queryRaw<{ assignedToId: string | null; resolvedAt: Date | null }[]>`
+    SELECT "assignedToId", "resolvedAt" FROM "ChatWorkflow" WHERE contact = ${contact} FOR UPDATE`;
+  return workflow;
+}
+
+async function lockActiveUser(transaction: Prisma.TransactionClient, id: string) {
+  const [user] = await transaction.$queryRaw<{ active: boolean }[]>`SELECT active FROM "User" WHERE id = ${id} FOR SHARE`;
+  return Boolean(user?.active);
+}
+
 function credentials(body: { email?: unknown; password?: unknown } | undefined) {
   const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
   const password = typeof body?.password === 'string' ? body.password : '';
@@ -187,7 +199,7 @@ class InboxController {
             const quoted = typeof message.context?.id === 'string' && message.context.id
               ? await transaction.message.findFirst({ where: { whatsappId: message.context.id, contact }, select: { id: true } })
               : null;
-            await transaction.message.createMany({ skipDuplicates: true, data: {
+            const inserted = await transaction.message.createMany({ skipDuplicates: true, data: {
               whatsappId: message.id, contact, contactName: profile?.name, body: message.text?.body ?? (caption || `[${message.type}]`),
               audioMediaId: mediaId(audio?.id),
               audioMimeType: typeof audio?.mime_type === 'string' ? audioType(audio.mime_type) : undefined,
@@ -197,6 +209,11 @@ class InboxController {
               attachmentFilename: attachmentId && typeof attachment?.filename === 'string' ? safeFilename(attachment.filename, 'Attachment') : undefined,
               incoming: true, status: 'received', createdAt, replyToId: quoted?.id
             } });
+            if (inserted.count) {
+              await transaction.$executeRaw`UPDATE "ChatWorkflow"
+                SET "resolvedAt" = NULL
+                WHERE contact = ${contact} AND date_trunc('second', "resolvedAt") <= ${createdAt}`;
+            }
           }
           for (const { id, status, errors } of value.statuses ?? []) {
             const rank = statusRanks[status];
@@ -283,7 +300,10 @@ class InboxController {
     await db.$transaction(async transaction => {
       const result = await transaction.user.updateMany({ where: { id, admin: false }, data: { active } });
       if (!result.count) throw new BadRequestException('Team member not found.');
-      if (!active) await transaction.session.deleteMany({ where: { userId: id } });
+      if (!active) {
+        await transaction.session.deleteMany({ where: { userId: id } });
+        await transaction.chatWorkflow.updateMany({ where: { assignedToId: id }, data: { assignedToId: null } });
+      }
     });
     return { ok: true };
   }
@@ -293,7 +313,7 @@ class InboxController {
     const user = await currentUser(request);
     const retainedSince = cutoff();
     return db.$queryRaw`SELECT latest.*, incoming.id AS "latestIncomingId", incoming."createdAt" AS "latestIncomingAt",
-      unread.count AS "unreadCount"
+      unread.count AS "unreadCount", workflow."resolvedAt", workflow."assignedToId", assignee.name AS "assignedToName"
     FROM (
       SELECT DISTINCT ON (contact) contact, "contactName", body, "createdAt"
       FROM "Message" WHERE "createdAt" >= ${retainedSince} ORDER BY contact, "createdAt" DESC, id DESC
@@ -304,12 +324,61 @@ class InboxController {
       ORDER BY "createdAt" DESC, id DESC LIMIT 1
     ) incoming ON true
     LEFT JOIN "ConversationRead" seen ON seen.contact = latest.contact AND seen."userId" = ${user.id}
+    LEFT JOIN "ChatWorkflow" workflow ON workflow.contact = latest.contact
+    LEFT JOIN "User" assignee ON assignee.id = workflow."assignedToId"
     JOIN LATERAL (
       SELECT count(*)::integer AS count FROM "Message"
       WHERE contact = latest.contact AND incoming AND "createdAt" >= ${retainedSince}
         AND (seen."messageId" IS NULL OR ("createdAt", id) > (seen."messageAt", seen."messageId"))
     ) unread ON true
     ORDER BY latest."createdAt" DESC`;
+  }
+
+  @Patch('api/chats/:contact/workflow')
+  async changeWorkflow(@Req() request: Request, @Param('contact') contact: string,
+    @Body() body: { action?: unknown; assigneeId?: unknown } | undefined) {
+    requireJson(request);
+    const user = await currentUser(request);
+    const action = body?.action;
+    if (action !== 'claim' && action !== 'assign' && action !== 'resolve' && action !== 'reopen') {
+      throw new BadRequestException('Invalid conversation action.');
+    }
+    const assigneeId = action === 'claim' ? user.id : body?.assigneeId;
+    if (action === 'assign') {
+      if (!user.admin) throw new ForbiddenException();
+      if (assigneeId !== null && (typeof assigneeId !== 'string' || !assigneeId || assigneeId.length > 100)) {
+        throw new BadRequestException('Choose an active team member.');
+      }
+    }
+    const conversation = await db.message.findFirst({ where: { contact, createdAt: { gte: cutoff() } }, select: { id: true } });
+    if (!conversation) throw new NotFoundException('Conversation unavailable.');
+
+    return db.$transaction(async transaction => {
+      const target = action === 'claim' || action === 'assign' ? assigneeId : user.id;
+      if (typeof target === 'string' && !await lockActiveUser(transaction, target)) {
+        throw new BadRequestException('Choose an active team member.');
+      }
+      const state = await lockChat(transaction, contact);
+      let change: Prisma.ChatWorkflowUncheckedUpdateInput;
+      if (action === 'claim') {
+        if (state.resolvedAt) throw new ConflictException('Reopen this conversation before taking it.');
+        if (state.assignedToId && state.assignedToId !== user.id) {
+          throw new ConflictException('Another team member already owns this conversation.');
+        }
+        change = { assignedToId: user.id };
+      } else if (action === 'assign') {
+        change = { assignedToId: typeof assigneeId === 'string' ? assigneeId : null };
+      } else {
+        if (!user.admin && state.assignedToId !== user.id && !(action === 'reopen' && !state.assignedToId)) {
+          throw new ForbiddenException('Only the assigned team member or an administrator can change this status.');
+        }
+        change = { resolvedAt: action === 'resolve' ? state.resolvedAt ?? new Date() : null };
+      }
+      const updated = await transaction.chatWorkflow.update({
+        where: { contact }, data: change, select: { assignedToId: true, resolvedAt: true, assignedTo: { select: { name: true } } }
+      });
+      return { assignedToId: updated.assignedToId, assignedToName: updated.assignedTo?.name ?? null, resolvedAt: updated.resolvedAt };
+    });
   }
 
   @Post('api/chats/:contact/seen')
@@ -529,10 +598,16 @@ class InboxController {
     const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
     if (!version || !phoneId || !token) throw new BadGatewayException('WhatsApp API configuration is missing.');
     const previewAttachment = attachment && isAttachmentKind(attachment.type) ? attachment : undefined;
-    const accepted = await db.message.createMany({ skipDuplicates: true, data: {
-      id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id,
-      attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename
-    } });
+    const accepted = await db.$transaction(async transaction => {
+      if (!await lockActiveUser(transaction, user.id)) throw new UnauthorizedException();
+      const state = await lockChat(transaction, contact);
+      if (state.resolvedAt) throw new ConflictException('Reopen this conversation before replying.');
+      if (!user.admin && state.assignedToId !== user.id) throw new ForbiddenException('Only the assigned team member can reply.');
+      return transaction.message.createMany({ skipDuplicates: true, data: {
+        id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id,
+        attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename
+      } });
+    });
     if (!accepted.count) {
       if (!attachment) return { id };
       const existing = await db.message.findFirst({ where: { id, contact, senderId: user.id }, select: { status: true } });
@@ -606,6 +681,8 @@ async function prune() {
   const threshold = cutoff();
   await db.$transaction([
     db.message.deleteMany({ where: { createdAt: { lt: threshold } } }),
+    db.$executeRaw`DELETE FROM "ChatWorkflow" workflow
+      WHERE NOT EXISTS (SELECT 1 FROM "Message" message WHERE message.contact = workflow.contact)`,
     db.conversationRead.deleteMany({ where: { messageAt: { lt: threshold } } }),
     db.deliveryStatus.deleteMany({ where: { updatedAt: { lt: threshold } } }),
     db.session.deleteMany({ where: { expiresAt: { lt: new Date() } } }),
