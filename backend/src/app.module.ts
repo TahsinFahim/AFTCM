@@ -9,6 +9,7 @@ import { WhatsAppWebhookModule } from './modules/whatsapp-webhook/whatsapp-webho
 import { ReportsModule } from './modules/reports/reports.module.js';
 import { MaintenanceModule } from './modules/maintenance/maintenance.module.js';
 import { QuickRepliesModule } from './modules/quick-replies/quick-replies.module.js';
+import { BillingModule } from './modules/billing/billing.module.js';
 
 @Module({
   imports: [
@@ -22,6 +23,7 @@ import { QuickRepliesModule } from './modules/quick-replies/quick-replies.module
     ReportsModule,
     MaintenanceModule,
     QuickRepliesModule,
+    BillingModule,
   ]
 })
 export class AppModule {}

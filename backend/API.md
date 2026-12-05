@@ -101,6 +101,12 @@ For an image album, send one upload per file with a distinct `id` and the same U
 | `POST /api/quick-replies` | Admin | Send `{ shortcut, label, body }`. Returns the created shortcut with `201`. Label and body limits are 80 and 4,096 characters. Duplicate shortcut returns `409`. |
 | `GET /api/reports?from=YYYY-MM-DD&to=YYYY-MM-DD` | Admin | `200`, returns `summary` with incoming, outgoing, delivered and failed counts, plus `staff` entries with reply counts. The inclusive UTC date range is limited to 20 days. |
 
+## Monthly WhatsApp billing usage
+
+`GET /api/billing-usage` requires an admin session. It returns delivery counts for the configured business number, the monthly free tier, the estimated remaining allowance and the next reset. Set `WA_BILLING_TIME_ZONE` to the Messaging account's IANA timezone. The default is `Asia/Dhaka`.
+
+The inbox counts distinct delivered webhook events with Meta pricing metadata. Free entry point deliveries and exempt replies are outside the monthly free tier. Historical webhook events received before tracking began are unavailable to this dashboard. Compare with WhatsApp Manager for account-wide billing.
+
 ## Webhook and operations
 
 Use the direct backend URL for these routes.

@@ -85,6 +85,17 @@ model DeliveryStatus {
 
   @@index([updatedAt])
 }
+
+model WhatsAppBillingDelivery {
+  phoneNumberId String
+  messageKey    String
+  deliveredAt   DateTime @db.Timestamptz(3)
+  classification String
+
+  @@id([phoneNumberId, messageKey])
+  @@index([phoneNumberId, deliveredAt])
+  @@index([deliveredAt])
+}
 model QuickReply {
   shortcut String @id @db.VarChar(32)
   label    String @db.VarChar(80)

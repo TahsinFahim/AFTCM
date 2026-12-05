@@ -1,3 +1,5 @@
+import type { WhatsAppPricing } from '../../billing/interfaces/pricing.interface.js';
+
 export type WhatsAppEvent = {
   object?: string;
   entry?: { changes?: { field?: string; value?: {
@@ -8,7 +10,7 @@ export type WhatsAppEvent = {
       text?: { body?: string }; audio?: { id?: string; mime_type?: string };
       image?: IncomingAttachment; document?: IncomingAttachment; video?: IncomingAttachment; context?: { id?: string };
     }[];
-    statuses?: { id: string; status: string; errors?: { code?: number }[] }[];
+    statuses?: { id: string; status: string; timestamp?: string; pricing?: WhatsAppPricing; errors?: { code?: number }[] }[];
   } }[] }[];
 };
 type IncomingAttachment = { id?: string; mime_type?: string; filename?: string; caption?: string };
