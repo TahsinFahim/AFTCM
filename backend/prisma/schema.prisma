@@ -34,6 +34,10 @@ model Message {
   body         String
   audioMediaId String?
   audioMimeType String?
+  attachmentId String?
+  attachmentType String?
+  attachmentMimeType String?
+  attachmentFilename String?
   incoming     Boolean
   status       String
   createdAt    DateTime @default(now())

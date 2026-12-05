@@ -71,13 +71,16 @@ type WhatsAppEvent = {
     messages?: {
       id: string; from?: string; from_user_id?: string; timestamp: string; type: string;
       text?: { body?: string }; audio?: { id?: string; mime_type?: string };
+      image?: IncomingAttachment; document?: IncomingAttachment; video?: IncomingAttachment;
     }[];
     statuses?: { id: string; status: string }[];
   } }[] }[];
 };
+type IncomingAttachment = { id?: string; mime_type?: string; filename?: string; caption?: string };
+type IncomingAttachmentKind = 'image' | 'document' | 'video';
 const statusRanks: Record<string, number> = { sent: 1, failed: 2, delivered: 3, read: 4 };
 const audioTypes = new Set(['audio/aac', 'audio/amr', 'audio/mpeg', 'audio/mp4', 'audio/ogg']);
-const audioRetention = 7 * day;
+const mediaRetention = 7 * day;
 const maxAttachmentBytes = 4_000_000;
 const attachmentTypes = {
   'image/jpeg': 'image',
@@ -117,6 +120,19 @@ function validateAttachment(file: Upload | undefined) {
 function audioType(value: string | null | undefined) {
   const type = value?.split(';', 1)[0].trim().toLowerCase();
   return type && audioTypes.has(type) ? type : undefined;
+}
+
+function isAttachmentKind(type: string | null): type is IncomingAttachmentKind {
+  return type === 'image' || type === 'document' || type === 'video';
+}
+
+function safeFilename(value: string | null | undefined, fallback: string) {
+  const name = Array.from(value?.replace(/[\u0000-\u001f\u007f/\\]/g, '').trim() ?? '').slice(0, 180).join('');
+  return name ? Buffer.from(name).toString() : fallback;
+}
+
+function mediaId(value: unknown) {
+  return typeof value === 'string' && /^\d{1,40}$/.test(value) ? value : undefined;
 }
 
 @Controller()
@@ -164,10 +180,18 @@ class InboxController {
             if (!message.id || !contact || !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
             const profile = value.contacts?.find(item => item.wa_id === contact || item.user_id === contact)?.profile;
             const audio = message.type === 'audio' ? message.audio : undefined;
+            const kind = isAttachmentKind(message.type) ? message.type : undefined;
+            const attachment = kind ? message[kind] : undefined;
+            const attachmentId = mediaId(attachment?.id);
+            const caption = typeof attachment?.caption === 'string' ? attachment.caption : undefined;
             await transaction.message.createMany({ skipDuplicates: true, data: {
-              whatsappId: message.id, contact, contactName: profile?.name, body: message.text?.body ?? `[${message.type}]`,
-              audioMediaId: typeof audio?.id === 'string' && /^\d{1,40}$/.test(audio.id) ? audio.id : undefined,
+              whatsappId: message.id, contact, contactName: profile?.name, body: message.text?.body ?? (caption || `[${message.type}]`),
+              audioMediaId: mediaId(audio?.id),
               audioMimeType: typeof audio?.mime_type === 'string' ? audioType(audio.mime_type) : undefined,
+              attachmentId,
+              attachmentType: attachmentId ? kind : undefined,
+              attachmentMimeType: attachmentId && typeof attachment?.mime_type === 'string' ? attachment.mime_type.slice(0, 100) : undefined,
+              attachmentFilename: attachmentId && typeof attachment?.filename === 'string' ? safeFilename(attachment.filename, 'Attachment') : undefined,
               incoming: true, status: 'received', createdAt
             } });
           }
@@ -328,11 +352,14 @@ class InboxController {
       include: { sender: { select: { name: true } } }
     });
     const staleBefore = Date.now() - pendingTimeout;
-    const audioCutoff = Date.now() - audioRetention;
-    return messages.reverse().map(({ audioMediaId, audioMimeType, ...message }) => ({
+    const mediaCutoff = Date.now() - mediaRetention;
+    return messages.reverse().map(({ audioMediaId, audioMimeType, attachmentId, attachmentType, attachmentMimeType, attachmentFilename, ...message }) => ({
       ...message,
       status: message.status === 'pending' && +message.createdAt < staleBefore ? 'unconfirmed' : message.status,
-      ...(audioMediaId && +message.createdAt >= audioCutoff ? { audioAvailable: true } : {})
+      ...(audioMediaId && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
+      ...(isAttachmentKind(attachmentType) ? { attachment: {
+        kind: attachmentType, filename: attachmentFilename, available: Boolean(attachmentId && +message.createdAt >= mediaCutoff)
+      } } : {})
     }));
   }
 
@@ -341,28 +368,45 @@ class InboxController {
     response.setHeader('Cache-Control', 'private, no-store');
     await currentUser(request);
     const message = await db.message.findFirst({
-      where: { id, createdAt: { gte: new Date(Date.now() - audioRetention) } },
+      where: { id, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
       select: { audioMediaId: true, audioMimeType: true }
     });
     if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
+    return this.streamMedia(request, response, message.audioMediaId, 'audio', message.audioMimeType);
+  }
+
+  @Get('api/messages/:id/attachment')
+  async openAttachment(@Req() request: Request, @Param('id') id: string, @Res() response: Response) {
+    response.setHeader('Cache-Control', 'private, no-store');
+    await currentUser(request);
+    const message = await db.message.findFirst({
+      where: { id, incoming: true, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
+      select: { attachmentId: true, attachmentType: true, attachmentMimeType: true, attachmentFilename: true }
+    });
+    if (!message?.attachmentId || !isAttachmentKind(message.attachmentType)) throw new NotFoundException('Attachment unavailable.');
+    return this.streamMedia(request, response, message.attachmentId, message.attachmentType, message.attachmentMimeType, message.attachmentFilename);
+  }
+
+  private async streamMedia(request: Request, response: Response, id: string, kind: IncomingAttachmentKind | 'audio',
+    storedMime: string | null, filename?: string | null) {
 
     const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
-    if (!version || !phoneId || !token) throw new ServiceUnavailableException('Audio playback unavailable.');
+    if (!version || !phoneId || !token) throw new ServiceUnavailableException('Media unavailable.');
     const controller = new AbortController();
     const cancel = () => controller.abort();
     response.once('close', cancel);
     const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(20_000)]);
     const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
     try {
-      const metadataUrl = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(message.audioMediaId)}`);
+      const metadataUrl = new URL(`https://graph.facebook.com/${version}/${encodeURIComponent(id)}`);
       metadataUrl.searchParams.set('phone_number_id', phoneId);
       const metadata = await fetch(metadataUrl, { headers, signal, redirect: 'error' });
-      if (metadata.status === 404) throw new NotFoundException('Audio unavailable.');
-      if (!metadata.ok) throw new BadGatewayException('Could not load audio.');
+      if (metadata.status === 404) throw new NotFoundException('Media unavailable.');
+      if (!metadata.ok) throw new BadGatewayException('Could not load media.');
       const { url, mime_type: mimeType } = await metadata.json() as { url: string; mime_type?: string };
       const downloadUrl = new URL(url);
       if (downloadUrl.origin !== 'https://lookaside.fbsbx.com' || downloadUrl.username || downloadUrl.password) {
-        throw new BadGatewayException('Invalid audio download URL.');
+        throw new BadGatewayException('Invalid media download URL.');
       }
 
       const range = request.get('range');
@@ -375,14 +419,23 @@ class InboxController {
         response.status(416).end();
         return;
       }
-      const type = audioType(file.headers.get('content-type')) || audioType(mimeType) || audioType(message.audioMimeType);
+      const types = [file.headers.get('content-type'), mimeType, storedMime];
+      const type = kind === 'audio' ? types.map(audioType).find(Boolean) :
+        kind === 'document' ? 'application/octet-stream' :
+          types.map(value => value?.split(';', 1)[0].trim().toLowerCase()).find(value =>
+            kind === 'image' ? value === 'image/jpeg' || value === 'image/png' : value === 'video/mp4');
       if (!file.ok || !file.body || !type) {
         await file.body?.cancel();
-        throw new BadGatewayException('Could not load audio.');
+        throw new BadGatewayException('Could not load media.');
       }
       response.status(file.status);
       response.setHeader('Content-Type', type);
       response.setHeader('X-Content-Type-Options', 'nosniff');
+      if (kind === 'document') {
+        const name = encodeURIComponent(safeFilename(filename, 'Attachment')).replace(/['()*]/g,
+          character => '%' + character.charCodeAt(0).toString(16));
+        response.setHeader('Content-Disposition', `attachment; filename*=UTF-8''${name}`);
+      }
       for (const name of ['content-range', 'accept-ranges', 'content-length']) {
         const value = file.headers.get(name);
         if (value && (name !== 'content-length' || !file.headers.has('content-encoding'))) response.setHeader(name, value);
@@ -392,7 +445,7 @@ class InboxController {
       if (response.destroyed) return;
       if (response.headersSent) response.destroy();
       else if (error instanceof NotFoundException || error instanceof BadGatewayException) throw error;
-      else throw new BadGatewayException('Could not load audio.');
+      else throw new BadGatewayException('Could not load media.');
     } finally {
       response.off('close', cancel);
     }
