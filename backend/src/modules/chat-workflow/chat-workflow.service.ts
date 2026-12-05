@@ -15,6 +15,10 @@ export class ChatWorkflowService {
     body: ChangeWorkflowDto | undefined) {
     requireJson(request);
     const user = await this.auth.currentUser(request);
+    return this.changeForUser(user, contact, body);
+  }
+
+  async changeForUser(user: { id: string; admin: boolean; name: string }, contact: string, body: ChangeWorkflowDto | undefined) {
     const action = body?.action;
     if (action !== 'open' && action !== 'claim' && action !== 'assign' && action !== 'resolve' && action !== 'reopen') {
       throw new BadRequestException('Invalid conversation action.');

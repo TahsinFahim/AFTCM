@@ -25,7 +25,8 @@ This reference describes the NestJS API used by the Onehaatbd team inbox.
 | Method and path | Request | Success |
 | --- | --- | --- |
 | `GET /api/chats` | Use `paged=1` for pagination. Optional `filter`, `search`, `scope=assigned`, `selected` and `before`. | `200`, paginated conversation list and counts. The legacy request without `paged=1` returns an array. |
-| `GET /api/chats/:contact` | Use `paged=1`, optional `before` and `q`. | `200`, up to 100 messages in chronological order. The legacy request without `paged=1` returns an array. |
+| `POST /api/chats/:contact/open` | Active session and JSON body `{}`. Checks visibility and auto-assigns an open, unassigned conversation. | `200`, returns `{ chat, items, nextCursor }` with the conversation summary and latest 100 messages. |
+| `GET /api/chats/:contact` | Use `paged=1`, optional `before` and `q`. Add `summary=1` to an unfiltered first page to refresh the thread with its summary. | `200`, up to 100 messages in chronological order. The legacy request without `paged=1` returns an array. |
 | `POST /api/chats/:contact/seen` | `{ "messageId": "<incoming-message-id>" }` using the inbox message ID. | `204`, advances the current user's read cursor. |
 | `PATCH /api/chats/:contact/workflow` | `{ action, assigneeId? }`. See actions below. | `200`, returns `assignedToId` and `resolvedAt`. Some successful branches also include `assignedToName`. |
 
@@ -68,7 +69,11 @@ The paginated response is `{ items, nextCursor }`. Message fields used by the in
 | `resolve` | Admin or assigned agent resolves a conversation. |
 | `reopen` | Admin or assigned agent reopens a conversation. An agent can also reopen an unassigned conversation. |
 
-Ownership conflicts can return `409`. Opening a conversation and fetching its history currently use separate endpoints. The discussed `POST /api/chats/:contact/open` endpoint is a proposal and has no implementation yet.
+Ownership conflicts can return `409`. Use `POST /api/chats/:contact/open` on entry, then `GET /api/chats/:contact?paged=1&summary=1` to refresh without repeating auto-assignment. The browser refreshes the conversation list separately.
+
+### Performance timing
+
+In browser Network tools, inspect `Server-Timing` on the open and list responses. The open endpoint reports `auth`, `assignment` and `history_and_summary`. The list endpoint reports `inbox_list`. The frontend proxy adds `proxy_upstream`, which includes the upstream trip and can overlap backend timings. In the Performance panel, `inbox-chat-ready` measures navigation to the rendered thread, including cached opens. Compare first-load, uncached-open and repeat-open timings separately.
 
 ## Replies and media
 

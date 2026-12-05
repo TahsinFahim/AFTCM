@@ -7,6 +7,7 @@ import { requireJson } from '../../common/http/require-json.js';
 import { cutoff, mediaRetention, pendingTimeout } from '../../config/retention.config.js';
 import { isAttachmentKind } from '../../integrations/whatsapp/media-format.js';
 import type { ChatSummary } from './interfaces/chat-summary.interface.js';
+import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.interface.js';
 import { decodeCursor, encodeCursor } from './inbox-cursor.js';
 
 type ConversationCounts = { mine: number; unassigned: number; all: number; unread: number; assignedUnread: number };
@@ -26,19 +27,15 @@ export class InboxService {
     private readonly workflow: ChatWorkflowService
   ) {}
 
-  async chats(request: Request, scope?: string, options?: Record<string, unknown>) {
-    const user = await this.auth.currentUser(request);
-    const allAssigned = scope === 'assigned';
-    if (allAssigned && !user.admin) throw new ForbiddenException();
+  private conversationRows(user: AuthenticatedUser, contact?: string) {
     const retainedSince = cutoff();
-    const paged = options?.paged === '1';
-    const visible = Prisma.sql`("assignedToId" IS NULL OR "assignedToId" = ${user.id})`;
-    const assigned = user.admin ? Prisma.sql`"assignedToId" IS NOT NULL` : Prisma.sql`FALSE`;
-    const rows = Prisma.sql`SELECT latest.*, incoming.id AS "latestIncomingId", incoming."createdAt" AS "latestIncomingAt",
+    return Prisma.sql`SELECT latest.*, incoming.id AS "latestIncomingId", incoming."createdAt" AS "latestIncomingAt",
       unread.count AS "unreadCount", workflow."resolvedAt", workflow."assignedToId", assignee.name AS "assignedToName"
     FROM (
       SELECT DISTINCT ON (contact) contact, "contactName", body, "createdAt"
-      FROM "Message" WHERE "createdAt" >= ${retainedSince} ORDER BY contact, "createdAt" DESC, id DESC
+      FROM "Message" WHERE "createdAt" >= ${retainedSince}
+        ${contact ? Prisma.sql`AND contact = ${contact}` : Prisma.empty}
+      ORDER BY contact, "createdAt" DESC, id DESC
     ) latest
     LEFT JOIN LATERAL (
       SELECT id, "createdAt" FROM "Message"
@@ -54,6 +51,16 @@ export class InboxService {
         AND (seen."messageId" IS NULL OR ("createdAt", id) > (seen."messageAt", seen."messageId"))
     ) unread ON true
     `;
+  }
+
+  async chats(request: Request, scope?: string, options?: Record<string, unknown>) {
+    const user = await this.auth.currentUser(request);
+    const allAssigned = scope === 'assigned';
+    if (allAssigned && !user.admin) throw new ForbiddenException();
+    const paged = options?.paged === '1';
+    const visible = Prisma.sql`("assignedToId" IS NULL OR "assignedToId" = ${user.id})`;
+    const assigned = user.admin ? Prisma.sql`"assignedToId" IS NOT NULL` : Prisma.sql`FALSE`;
+    const rows = this.conversationRows(user);
     if (!paged) {
       return this.prisma.$queryRaw<ChatSummary[]>`SELECT * FROM (${rows}) chats WHERE ${allAssigned ? assigned : visible}
         ORDER BY "createdAt" DESC, contact DESC`;
@@ -103,9 +110,39 @@ export class InboxService {
       nextCursor: last && page.items.length > conversationPageSize ? encodeCursor(last.createdAt, last.contact) : null };
   }
 
-  async chat(request: Request, contact: string, query?: unknown, paged = false, cursor?: unknown) {
+  async open(request: Request, contact: string) {
+    requireJson(request);
+    const started = performance.now();
+    const user = await this.auth.currentUser(request);
+    const authenticated = performance.now();
+    await this.workflow.changeForUser(user, contact, { action: 'open' });
+    const assigned = performance.now();
+    const response = await this.threadWithSummary(user, contact);
+    const timing = [
+      ['auth', authenticated - started], ['assignment', assigned - authenticated], ['history_and_summary', performance.now() - assigned]
+    ].map(([name, duration]) => `${name};dur=${Number(duration).toFixed(1)}`).join(', ');
+    return { response, timing };
+  }
+
+  private async threadWithSummary(user: AuthenticatedUser, contact: string) {
+    const [page, [chat]] = await Promise.all([
+      this.messagePage(contact, undefined, true),
+      this.prisma.$queryRaw<ChatSummary[]>`SELECT * FROM (${this.conversationRows(user, contact)}) chat
+        WHERE ${user.admin ? Prisma.sql`TRUE` : Prisma.sql`"assignedToId" = ${user.id} OR "assignedToId" IS NULL`}`
+    ]);
+    if (!chat) throw new NotFoundException('Conversation unavailable.');
+    return { chat, ...page };
+  }
+
+  async chat(request: Request, contact: string, query?: unknown, paged = false, cursor?: unknown, includeSummary = false) {
     const user = await this.auth.currentUser(request);
     await this.workflow.requireVisibleChat(contact, user);
+    if (paged && includeSummary && query === undefined && cursor === undefined) return this.threadWithSummary(user, contact);
+    const page = await this.messagePage(contact, query, paged, cursor);
+    return paged ? page : page.items;
+  }
+
+  private async messagePage(contact: string, query: unknown, paged: boolean, cursor?: unknown) {
     if (query !== undefined && (typeof query !== 'string' || query.length > 100)) throw new BadRequestException('Invalid search.');
     const term = typeof query === 'string' ? query.trim().replace(/[\\%_]/g, '\\$&') : '';
     const before = paged ? decodeCursor(cursor) : undefined;
@@ -133,8 +170,8 @@ export class InboxService {
         available: Boolean(attachmentId && message.status !== 'failed' && +message.createdAt >= mediaCutoff)
       } } : {})
     }));
-    return paged ? { items, nextCursor: messages.length > messagePageSize
-      ? encodeCursor(items[0].createdAt, items[0].id) : null } : items;
+    return { items, nextCursor: messages.length > messagePageSize
+      ? encodeCursor(items[0].createdAt, items[0].id) : null };
   }
 
   async markSeen(request: Request, contact: string, id: unknown) {
