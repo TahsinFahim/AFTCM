@@ -62,6 +62,7 @@ model Message {
   attachmentType String?
   attachmentMimeType String?
   attachmentFilename String?
+  attachmentBatchId String?
   incoming     Boolean
   status       String
   createdAt    DateTime @default(now())

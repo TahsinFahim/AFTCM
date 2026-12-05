@@ -82,11 +82,13 @@ Sending requires an open conversation, an authorized sender and an active 24-hou
 | Method and path | Request | Success |
 | --- | --- | --- |
 | `POST /api/chats/:contact` | `{ id, text, replyToId? }`. Text length is 1–4,096 characters after trimming. | `201`, returns `{ id }`. |
-| `POST /api/chats/:contact/attachment` | Multipart fields `id`, `file`, optional `replyToId` and `voice`. Include `X-Inbox-Upload: 1`. The file limit is 4,000,000 bytes. | `201`, returns `{ id, status }`. |
+| `POST /api/chats/:contact/attachment` | Multipart fields `id`, `file`, optional `replyToId`, `voice` and `batchId`. Include `X-Inbox-Upload: 1`. The file limit is 4,000,000 bytes. | `201`, returns `{ id, status }`. |
 | `GET /api/messages/:id/audio` | Session cookie and optional HTTP `Range` header. | Audio stream. |
 | `GET /api/messages/:id/attachment` | Session cookie and optional HTTP `Range` header. | Image, video or document stream. |
 
 `replyToId` is the stored inbox message ID. The quoted message must belong to the same conversation and have a WhatsApp message ID. Use `voice=true` for supported OGG voice notes. Media playback and downloads are available for up to seven days, subject to upstream media availability. Delivery updates arrive asynchronously through the webhook.
+
+For an image album, send one upload per file with a distinct `id` and the same UUID `batchId`. The history response exposes the batch as `attachmentBatchId`. Inbox groups those images for display. Each upload has its own delivery status.
 
 ## Team, quick replies and reports
 

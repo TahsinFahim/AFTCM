@@ -18,11 +18,11 @@ export class MessagingController {
 
   @Post('api/chats/:contact/attachment')
   @UseInterceptors(FileInterceptor('file', {
-    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 3, fieldSize: 100 }
+    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 4, fieldSize: 100 }
   }))
   sendAttachment(@Req() request: Request, @Param("contact") contact: string, @Body("id") id: AttachmentReplyDto["id"],
     @Body("voice") voice: AttachmentReplyDto["voice"], @Body("replyToId") replyToId: AttachmentReplyDto["replyToId"],
-    @UploadedFile() file: Upload | undefined) {
-    return this.service.sendAttachment(request, contact, id, voice, replyToId, file);
+    @UploadedFile() file: Upload | undefined, @Body("batchId") batchId: unknown) {
+    return this.service.sendAttachment(request, contact, id, voice, replyToId, file, batchId);
   }
 }

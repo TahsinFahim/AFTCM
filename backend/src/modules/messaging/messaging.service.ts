@@ -31,16 +31,20 @@ export class MessagingService {
   }
 
   async sendAttachment(request: Request, contact: string, id: AttachmentReplyDto["id"],
-    voice: AttachmentReplyDto["voice"], replyToId: AttachmentReplyDto["replyToId"], file: Upload | undefined) {
+    voice: AttachmentReplyDto["voice"], replyToId: AttachmentReplyDto["replyToId"], file: Upload | undefined, batchId?: unknown) {
     if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();
     const attachment = validateAttachment(file);
+    if (batchId !== undefined && (attachment.type !== 'image' || typeof batchId !== 'string' ||
+      !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(batchId))) {
+      throw new BadRequestException('Invalid image batch.');
+    }
     return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, replyToId, {
-      ...attachment, voice: voice === 'true' && attachment.mime === 'audio/ogg'
+      ...attachment, voice: voice === 'true' && attachment.mime === 'audio/ogg', batchId: typeof batchId === 'string' ? batchId : undefined
     });
   }
 
   private async submitReply(request: Request, contact: string, id: unknown, text: string, replyToId: unknown,
-    attachment?: ReturnType<typeof validateAttachment> & { voice: boolean }) {
+    attachment?: ReturnType<typeof validateAttachment> & { voice: boolean; batchId?: string }) {
     const user = await this.auth.currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const last = await this.prisma.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
@@ -60,7 +64,8 @@ export class MessagingService {
       await this.workflow.requireReplyPermission(transaction, contact, user);
       return transaction.message.createMany({ skipDuplicates: true, data: {
         id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id,
-        attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename
+        attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename,
+        attachmentBatchId: attachment?.batchId
       } });
     });
     if (!accepted.count) {
