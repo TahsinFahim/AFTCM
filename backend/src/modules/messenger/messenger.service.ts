@@ -7,7 +7,14 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
 import type { MessengerEvent } from './interfaces/messenger-event.interface.js';
 import { messengerContact, messengerRecipient } from './messenger-contact.js';
-import { incomingMessengerMedia, messengerMediaUrl } from './messenger-media.js';
+import { fetchMessengerMedia, incomingMessengerMedia, messengerMediaUrl } from './messenger-media.js';
+
+type AttachmentMetadata = {
+  file_url?: string;
+  mime_type?: string;
+  name?: string;
+  image_data?: { url?: string; preview_url?: string };
+};
 
 @Injectable()
 export class MessengerService {
@@ -136,27 +143,49 @@ export class MessengerService {
     return id;
   }
 
-  async downloadAttachment(pageId: string, reference: string, range: string | undefined, signal: AbortSignal) {
+  async downloadAttachment(pageId: string, reference: string, kind: string, range: string | undefined, signal: AbortSignal) {
     const credentials = this.pageCredentials(pageId);
     if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
     const { mid, index, url } = JSON.parse(reference) as { mid?: string; index?: number; url?: string };
     const headers = range ? { Range: range } : undefined;
-    const direct = messengerMediaUrl(url);
-    if (direct) {
-      const file = await fetch(direct, { headers, redirect: 'manual', signal });
-      if (file.ok || file.status === 416) return { file };
-      await file.body?.cancel();
+    const tried = new Set<string>();
+    const load = async (value: unknown) => {
+      const source = messengerMediaUrl(value);
+      if (!source || tried.has(source.href)) return;
+      tried.add(source.href);
+      const file = await fetchMessengerMedia(source, headers, signal);
+      if (file?.ok || file?.status === 416) return file;
+      await file?.body?.cancel();
+    };
+    const direct = await load(url);
+    if (direct) return { file: direct };
+    if (typeof mid !== 'string' || !/^[\w.+:=/-]{1,512}$/.test(mid) || mid === '.' || mid === '..') {
+      throw new BadGatewayException('Messenger media unavailable.');
     }
-    if (typeof mid !== 'string' || !/^[\w+=-]{1,512}$/.test(mid)) throw new BadGatewayException('Messenger media unavailable.');
-    const metadata = await fetch(`https://graph.facebook.com/${credentials.version}/${encodeURIComponent(mid)}/attachments?fields=file_url,mime_type,name`, {
-      headers: { Authorization: 'Bearer ' + credentials.token }, redirect: 'error', signal
-    });
-    if (!metadata.ok) throw new BadGatewayException('Messenger media unavailable.');
-    const { data } = await metadata.json() as { data?: { file_url?: string; mime_type?: string; name?: string }[] };
-    const item = Array.isArray(data) ? data[index ?? 0] : undefined;
-    const refreshed = messengerMediaUrl(item?.file_url);
-    if (!refreshed) throw new BadGatewayException('Messenger media unavailable.');
-    const file = await fetch(refreshed, { headers, redirect: 'manual', signal });
-    return { file, mimeType: item?.mime_type, filename: item?.name };
+    const base = `https://graph.facebook.com/${credentials.version}/${encodeURIComponent(mid)}`;
+    const graphOptions = { headers: { Authorization: 'Bearer ' + credentials.token }, redirect: 'error' as const, signal };
+    if (kind === 'image') {
+      const response = await fetch(base + '?fields=attachments{image_data,file_url,name}', graphOptions);
+      if (response.ok) {
+        const message = await response.json() as { attachments?: { data?: AttachmentMetadata[] } };
+        const item = message.attachments?.data?.[index ?? 0];
+        for (const candidate of [item?.image_data?.url, item?.file_url, item?.image_data?.preview_url]) {
+          const file = await load(candidate);
+          if (file) return { file, filename: item?.name };
+        }
+      } else {
+        await response.body?.cancel();
+      }
+    }
+    const metadata = await fetch(base + '/attachments?fields=file_url,mime_type,name', graphOptions);
+    if (metadata.ok) {
+      const { data } = await metadata.json() as { data?: AttachmentMetadata[] };
+      const item = data?.[index ?? 0];
+      const file = await load(item?.file_url);
+      if (file) return { file, mimeType: item?.mime_type, filename: item?.name };
+    } else {
+      await metadata.body?.cancel();
+    }
+    throw new BadGatewayException('Messenger media unavailable.');
   }
 }

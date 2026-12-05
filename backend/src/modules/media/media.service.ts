@@ -62,7 +62,7 @@ export class MediaService {
     const previewPdf = kind === 'document' && request.query.preview === 'pdf';
     try {
       const range = request.get('range');
-      const media = messenger ? await this.messenger.downloadAttachment(messenger.pageId, id, range, signal) :
+      const media = messenger ? await this.messenger.downloadAttachment(messenger.pageId, id, kind, range, signal) :
         whatsapp ? await this.whatsapp.download(whatsapp, id, range, signal) : undefined;
       if (!media) throw new ServiceUnavailableException('Media unavailable.');
       const { file, mimeType } = media;

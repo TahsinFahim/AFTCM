@@ -6,9 +6,22 @@ export function messengerMediaUrl(value: unknown): URL | undefined {
   try {
     const url = new URL(value);
     if (url.protocol === 'https:' && !url.username && !url.password && !url.port &&
-        /(^|\.)(fbsbx\.com|fbcdn\.net)$/.test(url.hostname)) return url;
+        (/(^|\.)(fbsbx\.com|fbcdn\.net)$/.test(url.hostname) || url.hostname === 'lookaside.facebook.com')) return url;
   } catch {
     return;
+  }
+}
+
+export async function fetchMessengerMedia(url: URL, headers: HeadersInit | undefined, signal: AbortSignal) {
+  for (let redirects = 0; redirects <= 3; redirects++) {
+    const response = await fetch(url, { headers, redirect: 'manual', signal });
+    if (![301, 302, 303, 307, 308].includes(response.status)) return response;
+    const location = response.headers.get('location');
+    await response.body?.cancel();
+    if (!location) return;
+    const next = messengerMediaUrl(URL.parse(location, url)?.href);
+    if (!next) return;
+    url = next;
   }
 }
 
