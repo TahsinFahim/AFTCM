@@ -397,7 +397,8 @@ class InboxController {
       status: message.status === 'pending' && +message.createdAt < staleBefore ? 'unconfirmed' : message.status,
       ...(audioMediaId && message.status !== 'failed' && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
       ...(isAttachmentKind(attachmentType) ? { attachment: {
-        kind: attachmentType, filename: attachmentFilename, available: Boolean(attachmentId && +message.createdAt >= mediaCutoff)
+        kind: attachmentType, filename: attachmentFilename,
+        available: Boolean(attachmentId && message.status !== 'failed' && +message.createdAt >= mediaCutoff)
       } } : {})
     }));
   }
@@ -407,7 +408,7 @@ class InboxController {
     response.setHeader('Cache-Control', 'private, no-store');
     await currentUser(request);
     const message = await db.message.findFirst({
-      where: { id, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
+      where: { id, status: { not: 'failed' }, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
       select: { audioMediaId: true, audioMimeType: true }
     });
     if (!message?.audioMediaId) throw new NotFoundException('Audio unavailable.');
@@ -419,7 +420,7 @@ class InboxController {
     response.setHeader('Cache-Control', 'private, no-store');
     await currentUser(request);
     const message = await db.message.findFirst({
-      where: { id, incoming: true, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
+      where: { id, status: { not: 'failed' }, createdAt: { gte: new Date(Date.now() - mediaRetention) } },
       select: { attachmentId: true, attachmentType: true, attachmentMimeType: true, attachmentFilename: true }
     });
     if (!message?.attachmentId || !isAttachmentKind(message.attachmentType)) throw new NotFoundException('Attachment unavailable.');
@@ -527,8 +528,10 @@ class InboxController {
     if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
     const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
     if (!version || !phoneId || !token) throw new BadGatewayException('WhatsApp API configuration is missing.');
+    const previewAttachment = attachment && isAttachmentKind(attachment.type) ? attachment : undefined;
     const accepted = await db.message.createMany({ skipDuplicates: true, data: {
-      id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id
+      id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id,
+      attachmentType: previewAttachment?.type, attachmentMimeType: previewAttachment?.mime, attachmentFilename: previewAttachment?.filename
     } });
     if (!accepted.count) {
       if (!attachment) return { id };
@@ -539,6 +542,7 @@ class InboxController {
     let status = 'unconfirmed';
     let whatsappId: string | undefined;
     let audioMediaId: string | undefined;
+    let attachmentId: string | undefined;
     let attemptedSend = false;
     try {
       const graphUrl = `https://graph.facebook.com/${version}/${phoneId}`;
@@ -555,6 +559,7 @@ class InboxController {
         const { id: mediaId } = await upload.json() as { id?: unknown };
         if (typeof mediaId !== 'string' || !/^\d{1,40}$/.test(mediaId)) throw new Error('Invalid media ID');
         if (attachment.type === 'audio') audioMediaId = mediaId;
+        else attachmentId = mediaId;
         payload = { type: attachment.type, [attachment.type]: {
           id: mediaId,
           ...(attachment.type === 'document' ? { filename: attachment.filename } : {}),
@@ -583,7 +588,7 @@ class InboxController {
     await db.$transaction(async transaction => {
       if (whatsappId) await transaction.$executeRaw`SELECT pg_advisory_xact_lock(hashtextextended(${whatsappId}, 0))`;
       await transaction.message.update({ where: { id }, data: {
-        whatsappId, status, audioMediaId, audioMimeType: audioMediaId ? attachment?.mime : undefined
+        whatsappId, status, attachmentId, audioMediaId, audioMimeType: audioMediaId ? attachment?.mime : undefined
       } });
       if (whatsappId) {
         await transaction.$executeRaw`UPDATE "Message" SET status = d.status FROM "DeliveryStatus" d
