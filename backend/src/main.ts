@@ -71,7 +71,7 @@ type WhatsAppEvent = {
     messages?: {
       id: string; from?: string; from_user_id?: string; timestamp: string; type: string;
       text?: { body?: string }; audio?: { id?: string; mime_type?: string };
-      image?: IncomingAttachment; document?: IncomingAttachment; video?: IncomingAttachment;
+      image?: IncomingAttachment; document?: IncomingAttachment; video?: IncomingAttachment; context?: { id?: string };
     }[];
     statuses?: { id: string; status: string; errors?: { code?: number }[] }[];
   } }[] }[];
@@ -184,6 +184,9 @@ class InboxController {
             const attachment = kind ? message[kind] : undefined;
             const attachmentId = mediaId(attachment?.id);
             const caption = typeof attachment?.caption === 'string' ? attachment.caption : undefined;
+            const quoted = typeof message.context?.id === 'string' && message.context.id
+              ? await transaction.message.findFirst({ where: { whatsappId: message.context.id, contact }, select: { id: true } })
+              : null;
             await transaction.message.createMany({ skipDuplicates: true, data: {
               whatsappId: message.id, contact, contactName: profile?.name, body: message.text?.body ?? (caption || `[${message.type}]`),
               audioMediaId: mediaId(audio?.id),
@@ -192,7 +195,7 @@ class InboxController {
               attachmentType: attachmentId ? kind : undefined,
               attachmentMimeType: attachmentId && typeof attachment?.mime_type === 'string' ? attachment.mime_type.slice(0, 100) : undefined,
               attachmentFilename: attachmentId && typeof attachment?.filename === 'string' ? safeFilename(attachment.filename, 'Attachment') : undefined,
-              incoming: true, status: 'received', createdAt
+              incoming: true, status: 'received', createdAt, replyToId: quoted?.id
             } });
           }
           for (const { id, status, errors } of value.statuses ?? []) {
@@ -287,19 +290,43 @@ class InboxController {
 
   @Get('api/chats')
   async chats(@Req() request: Request) {
-    await currentUser(request);
+    const user = await currentUser(request);
     const retainedSince = cutoff();
-    return db.$queryRaw`SELECT latest.*, incoming.id AS "latestIncomingId"
+    return db.$queryRaw`SELECT latest.*, incoming.id AS "latestIncomingId", incoming."createdAt" AS "latestIncomingAt",
+      unread.count AS "unreadCount"
     FROM (
       SELECT DISTINCT ON (contact) contact, "contactName", body, "createdAt"
       FROM "Message" WHERE "createdAt" >= ${retainedSince} ORDER BY contact, "createdAt" DESC, id DESC
     ) latest
     LEFT JOIN LATERAL (
-      SELECT id FROM "Message"
+      SELECT id, "createdAt" FROM "Message"
       WHERE contact = latest.contact AND incoming AND "createdAt" >= ${retainedSince}
       ORDER BY "createdAt" DESC, id DESC LIMIT 1
     ) incoming ON true
+    LEFT JOIN "ConversationRead" seen ON seen.contact = latest.contact AND seen."userId" = ${user.id}
+    JOIN LATERAL (
+      SELECT count(*)::integer AS count FROM "Message"
+      WHERE contact = latest.contact AND incoming AND "createdAt" >= ${retainedSince}
+        AND (seen."messageId" IS NULL OR ("createdAt", id) > (seen."messageAt", seen."messageId"))
+    ) unread ON true
     ORDER BY latest."createdAt" DESC`;
+  }
+
+  @Post('api/chats/:contact/seen')
+  @HttpCode(204)
+  async markSeen(@Req() request: Request, @Param('contact') contact: string, @Body('messageId') id: unknown) {
+    requireJson(request);
+    const user = await currentUser(request);
+    if (typeof id !== 'string' || !id || id.length > 100) throw new BadRequestException('Invalid message.');
+    const message = await db.message.findFirst({
+      where: { id, contact, incoming: true, createdAt: { gte: cutoff() } },
+      select: { id: true, createdAt: true }
+    });
+    if (!message) throw new NotFoundException('Message unavailable.');
+    await db.$executeRaw`INSERT INTO "ConversationRead" ("userId", contact, "messageAt", "messageId")
+      VALUES (${user.id}, ${contact}, ${message.createdAt}, ${message.id})
+      ON CONFLICT ("userId", contact) DO UPDATE SET "messageAt" = EXCLUDED."messageAt", "messageId" = EXCLUDED."messageId"
+      WHERE ("ConversationRead"."messageAt", "ConversationRead"."messageId") < (EXCLUDED."messageAt", EXCLUDED."messageId")`;
   }
 
   @Get('api/reports')
@@ -348,12 +375,20 @@ class InboxController {
   }
 
   @Get('api/chats/:contact')
-  async chat(@Req() request: Request, @Param('contact') contact: string) {
+  async chat(@Req() request: Request, @Param('contact') contact: string, @Query('q') query?: unknown) {
     await currentUser(request);
+    if (query !== undefined && (typeof query !== 'string' || query.length > 100)) throw new BadRequestException('Invalid search.');
+    const term = typeof query === 'string' ? query.trim().replace(/[\\%_]/g, '\\$&') : '';
     const messages = await db.message.findMany({
-      where: { contact, createdAt: { gte: cutoff() } },
+      where: { contact, createdAt: { gte: cutoff() }, ...(term ? { OR: [
+        { body: { contains: term, mode: 'insensitive' } },
+        { attachmentFilename: { contains: term, mode: 'insensitive' } }
+      ] } : {}) },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: 100,
-      include: { sender: { select: { name: true } } }
+      include: {
+        sender: { select: { name: true } },
+        replyTo: { select: { id: true, body: true, incoming: true, contactName: true, attachmentFilename: true, sender: { select: { name: true } } } }
+      }
     });
     const staleBefore = Date.now() - pendingTimeout;
     const mediaCutoff = Date.now() - mediaRetention;
@@ -456,36 +491,44 @@ class InboxController {
   }
 
   @Post('api/chats/:contact')
-  async reply(@Req() request: Request, @Param('contact') contact: string, @Body() body: { id?: unknown; text?: unknown }) {
+  async reply(@Req() request: Request, @Param('contact') contact: string, @Body() body: { id?: unknown; text?: unknown; replyToId?: unknown }) {
     requireJson(request);
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     if (!text || text.length > 4096) throw new BadRequestException('Enter a valid reply.');
-    return this.submitReply(request, contact, body?.id, text);
+    return this.submitReply(request, contact, body?.id, text, body?.replyToId);
   }
 
   @Post('api/chats/:contact/attachment')
   @UseInterceptors(FileInterceptor('file', {
-    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 2, fieldSize: 64 }
+    limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 3, fieldSize: 100 }
   }))
   async sendAttachment(@Req() request: Request, @Param('contact') contact: string, @Body('id') id: unknown,
-    @Body('voice') voice: unknown, @UploadedFile() file: Upload | undefined) {
+    @Body('voice') voice: unknown, @Body('replyToId') replyToId: unknown, @UploadedFile() file: Upload | undefined) {
     if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();
     const attachment = validateAttachment(file);
-    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, {
+    return this.submitReply(request, contact, id, `[${attachment.type}] ${attachment.filename}`, replyToId, {
       ...attachment, voice: voice === 'true' && attachment.mime === 'audio/ogg'
     });
   }
 
-  private async submitReply(request: Request, contact: string, id: unknown, text: string,
+  private async submitReply(request: Request, contact: string, id: unknown, text: string, replyToId: unknown,
     attachment?: ReturnType<typeof validateAttachment> & { voice: boolean }) {
     const user = await currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const last = await db.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
     if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
+    if (replyToId !== undefined && (typeof replyToId !== 'string' || !replyToId || replyToId.length > 100)) {
+      throw new BadRequestException('Invalid quoted message.');
+    }
+    const quoted = typeof replyToId === 'string' ? await db.message.findFirst({
+      where: { id: replyToId, contact, createdAt: { gte: cutoff() } },
+      select: { id: true, whatsappId: true }
+    }) : null;
+    if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
     const { WA_GRAPH_VERSION: version, WA_PHONE_NUMBER_ID: phoneId, WA_ACCESS_TOKEN: token } = process.env;
     if (!version || !phoneId || !token) throw new BadGatewayException('WhatsApp API configuration is missing.');
     const accepted = await db.message.createMany({ skipDuplicates: true, data: {
-      id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id
+      id, contact, contactName: last.contactName, body: text, incoming: false, status: 'pending', senderId: user.id, replyToId: quoted?.id
     } });
     if (!accepted.count) {
       if (!attachment) return { id };
@@ -522,7 +565,10 @@ class InboxController {
       const response = await fetch(graphUrl + '/messages', {
         method: 'POST', signal: AbortSignal.timeout(15000),
         headers: { ...authorization, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ messaging_product: 'whatsapp', to: contact, ...payload })
+        body: JSON.stringify({
+          messaging_product: 'whatsapp', to: contact, ...payload,
+          ...(quoted?.whatsappId ? { context: { message_id: quoted.whatsappId } } : {})
+        })
       });
       if (response.ok) {
         const result = await response.json() as { messages?: { id: string }[] };
@@ -555,6 +601,7 @@ async function prune() {
   const threshold = cutoff();
   await db.$transaction([
     db.message.deleteMany({ where: { createdAt: { lt: threshold } } }),
+    db.conversationRead.deleteMany({ where: { messageAt: { lt: threshold } } }),
     db.deliveryStatus.deleteMany({ where: { updatedAt: { lt: threshold } } }),
     db.session.deleteMany({ where: { expiresAt: { lt: new Date() } } }),
     db.message.updateMany({

@@ -17,6 +17,18 @@ model User {
   active       Boolean   @default(true)
   sessions     Session[]
   messages     Message[]
+  conversationReads ConversationRead[]
+}
+
+model ConversationRead {
+  userId String
+  contact String
+  messageAt DateTime
+  messageId String
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@id([userId, contact])
+  @@index([messageAt])
 }
 
 model Session {
@@ -43,9 +55,13 @@ model Message {
   createdAt    DateTime @default(now())
   senderId     String?
   sender       User?    @relation(fields: [senderId], references: [id])
+  replyToId    String?
+  replyTo      Message? @relation("MessageReplies", fields: [replyToId], references: [id], onDelete: SetNull)
+  replies      Message[] @relation("MessageReplies")
 
   @@index([contact, createdAt])
   @@index([createdAt])
+  @@index([replyToId])
 }
 
 model DeliveryStatus {
