@@ -1,22 +1,15 @@
-# Onehaatbd Inbox
+# Onehaatbd WhatsApp backend
 
-Next.js serves the team inbox and privacy policy. NestJS receives WhatsApp webhooks and sends agent-written text replies. Prisma stores users, sessions, and messages in PostgreSQL.
+The NestJS application in `backend/` receives WhatsApp webhooks, serves the inbox API, and stores data in PostgreSQL through Prisma.
 
 ## Run locally
 
-Use Node.js 24 and a PostgreSQL database. Install packages with `npm.cmd ci`. Copy missing settings from `.env.example` into the private root `.env` without replacing the existing WhatsApp credentials.
+From `backend/`, install dependencies with `npm ci`. Use `backend/.env.example` to configure PostgreSQL, WhatsApp, and an optional first admin. Apply pending migrations with `npm run db:migrate`, then run `npm run dev`. The local health endpoint is `http://127.0.0.1:3001/health`.
 
-- Set `DATABASE_URL` to the PostgreSQL connection string.
-- Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` to create the first administrator at API startup. Use a password of at least 12 characters. Once the account exists, remove both bootstrap values from the environment. Restarting the API does not reset the password of an existing account.
+## Deploy to Vercel
 
-Run `npm.cmd run db:migrate`, then `npm.cmd start` for the API on port 3001. In another terminal run `npm.cmd run dev:web -- -p 3002` and open `http://localhost:3002/`. The old test server can continue to use port 3000 during the migration.
+Import the repository into a single backend project. Set its Production Branch to `main`, Root Directory to `backend`, Framework Preset to NestJS, and Node.js version to 24.x. Leave Build Command and Output Directory overrides off.
 
-The admin can sign in, open **Team**, and create individual agent accounts. Agents can access all conversations. A new inbound message opens a 24-hour text reply window. Messages with an unconfirmed send status may have reached WhatsApp, so check before sending again. The API removes expired conversation records from the active database while it runs. Set backup retention separately when configuring PostgreSQL.
+Set the backend environment variables in Vercel. Use the pooled Neon URL for `DATABASE_URL`, the WhatsApp settings for the intended number, and a random `CRON_SECRET` for scheduled cleanup. Set `ADMIN_EMAIL` and `ADMIN_PASSWORD` to bootstrap the first inbox administrator if needed.
 
-## Deploy
-
-1. Deploy the NestJS backend with Node.js 24 and a managed PostgreSQL database. Run `npm run build:api`, apply `npm run db:migrate` before releasing, and start with `npm run start:api`. Set `HOST=0.0.0.0`, `NODE_ENV=production`, and the database and WhatsApp environment variables on the backend host.
-2. Deploy the Next.js app to Vercel using this repository root. Override the build command to `npm run build:web` and use `web/.next` as the Next.js build output. Set `INBOX_API_URL` to the public HTTPS origin of the NestJS backend before building. Keep all WhatsApp credentials and database credentials on the backend.
-3. In Meta, update the callback to the backend origin followed by `/webhooks/whatsapp`. Use the existing webhook verify token and confirm that the `messages` field is subscribed. The privacy policy lives at `/privacy-policy` on the Next.js deployment.
-
-The legacy SQLite webhook is available with `npm run start:legacy`. Existing SQLite rows are not copied automatically into PostgreSQL. Keep the previous callback running until the new one is verified.
+Create a new deployment from `main`, then check `/health`. Use `/webhooks/whatsapp` on the production domain as the Meta callback.
