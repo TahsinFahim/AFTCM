@@ -8,7 +8,7 @@ export interface MessengerItem {
   recipient?: { id?: string };
   timestamp?: number;
   delivery?: { mids?: unknown[] };
-  read?: { watermark?: number };
+  read?: { watermark?: number | string };
   message_edit?: { mid?: string; text?: string; num_edit?: number };
   reaction?: { mid?: string; action?: string; emoji?: string };
   message?: { mid?: string; text?: string; is_echo?: boolean; reply_to?: { mid?: string }; attachments?: MessengerAttachment[] };

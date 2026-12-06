@@ -80,7 +80,9 @@ export class MessengerService {
         }
         if (fromPage) continue;
         if (item.delivery || item.read) {
-          const watermark = item.read?.watermark;
+          const rawWatermark = item.read?.watermark;
+          const watermark = typeof rawWatermark === 'string' && /^\d{1,15}$/.test(rawWatermark)
+            ? Number(rawWatermark) : rawWatermark;
           const mids = Array.isArray(item.delivery?.mids) ? item.delivery.mids.slice(0, 100)
             .filter((mid): mid is string => typeof mid === 'string' && Boolean(mid) && mid.length <= 512) : [];
           const keys = mids.map(mid => messengerReceiptKey(contact, mid));
