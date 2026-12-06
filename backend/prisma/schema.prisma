@@ -57,6 +57,8 @@ model Message {
   contact      String
   contactName  String?
   body         String
+  originalBody String?
+  editedAt     DateTime?
   audioMediaId String?
   audioMimeType String?
   attachmentId String?

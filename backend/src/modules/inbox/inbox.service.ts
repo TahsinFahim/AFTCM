@@ -169,6 +169,7 @@ export class InboxService {
         { attachmentFilename: { contains: term, mode: 'insensitive' as const } }
       ] }] : [])] },
       orderBy: [{ createdAt: 'desc' }, { id: 'desc' }], take: messagePageSize + Number(paged),
+      omit: { originalBody: true },
       include: {
         sender: { select: { name: true } },
         replyTo: { select: { id: true, body: true, incoming: true, contactName: true, attachmentFilename: true, sender: { select: { name: true } } } }

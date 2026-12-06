@@ -9,6 +9,7 @@ import { requireJson } from '../../common/http/require-json.js';
 import { cutoff, day } from '../../config/retention.config.js';
 import { isAttachmentKind } from '../../integrations/whatsapp/media-format.js';
 import type { TextReplyDto } from './dto/text-reply.dto.js';
+import type { EditMessageDto } from './dto/edit-message.dto.js';
 import type { AttachmentReplyDto } from './dto/attachment-reply.dto.js';
 import type { Upload } from './interfaces/outbound-message.interface.js';
 import type { WhatsAppUpload, WhatsAppSendResult } from '../../integrations/whatsapp/interfaces/whatsapp-api.interface.js';
@@ -36,6 +37,36 @@ export class MessagingService {
     const text = typeof body?.text === 'string' ? body.text.trim() : '';
     if (!text || text.length > 4096) throw new BadRequestException('Enter a valid reply.');
     return this.submitReply(request, contact, body?.id, text, body?.replyToId);
+  }
+
+  async edit(request: Request, contact: string, body: EditMessageDto) {
+    requireJson(request);
+    const user = await this.auth.currentUser(request);
+    const { id, previousText } = body ?? {};
+    const text = typeof body?.text === 'string' ? body.text.trim() : '';
+    const limit = instagramRecipient(contact) ? 1000 : messengerRecipient(contact) ? 2000 : 4096;
+    if (typeof id !== 'string' || !id || id.length > 100 || typeof previousText !== 'string' ||
+      previousText.length > 4096 || !text || text.length > limit || previousText === text) {
+      throw new BadRequestException('Enter a valid message edit.');
+    }
+    return this.prisma.$transaction(async transaction => {
+      await this.workflow.requireReplyPermission(transaction, contact, user);
+      const editedAt = new Date();
+      const updated = await transaction.message.updateMany({
+        where: {
+          id, contact, senderId: user.id, incoming: false, body: previousText,
+          attachmentId: null, attachmentType: null, attachmentFilename: null, audioMediaId: null,
+          createdAt: { gte: cutoff() }, status: { in: ['accepted', 'sent', 'delivered', 'read'] }
+        },
+        data: { body: text, editedAt }
+      });
+      if (!updated.count) throw new ConflictException('This message cannot be edited or has changed. Reopen it and try again.');
+      await transaction.message.updateMany({
+        where: { id, originalBody: null },
+        data: { originalBody: previousText }
+      });
+      return { id, body: text, editedAt };
+    });
   }
 
   async sendAttachment(request: Request, contact: string, id: AttachmentReplyDto["id"],

@@ -1,7 +1,8 @@
-import { Controller, Post, Param, Req, Body, UploadedFile, UseInterceptors } from '@nestjs/common';
+import { Controller, Patch, Post, Param, Req, Body, UploadedFile, UseInterceptors } from '@nestjs/common';
 import { MessagingService } from './messaging.service.js';
 import type { Request } from 'express';
 import type { TextReplyDto } from './dto/text-reply.dto.js';
+import type { EditMessageDto } from './dto/edit-message.dto.js';
 import type { AttachmentReplyDto } from './dto/attachment-reply.dto.js';
 import type { Upload } from './interfaces/outbound-message.interface.js';
 import { FileInterceptor } from '@nestjs/platform-express';
@@ -14,6 +15,11 @@ export class MessagingController {
   @Post('api/chats/:contact')
   reply(@Req() request: Request, @Param("contact") contact: string, @Body() body: TextReplyDto) {
     return this.service.reply(request, contact, body);
+  }
+
+  @Patch('api/chats/:contact/edit')
+  edit(@Req() request: Request, @Param('contact') contact: string, @Body() body: EditMessageDto) {
+    return this.service.edit(request, contact, body);
   }
 
   @Post('api/chats/:contact/attachment')
