@@ -16,6 +16,8 @@ import { validateAttachment } from './attachment.js';
 import { MessengerService } from '../messenger/messenger.service.js';
 import { messengerRecipient } from '../messenger/messenger-contact.js';
 import { lockMessengerReceipts, messengerReadKey, messengerReceiptKey } from '../messenger/messenger-receipts.js';
+import { InstagramService } from '../instagram/instagram.service.js';
+import { instagramRecipient } from '../instagram/instagram-contact.js';
 
 @Injectable()
 export class MessagingService {
@@ -24,7 +26,8 @@ export class MessagingService {
     private readonly auth: AuthService,
     private readonly workflow: ChatWorkflowService,
     private readonly whatsapp: WhatsAppClient,
-    private readonly messenger: MessengerService
+    private readonly messenger: MessengerService,
+    private readonly instagram: InstagramService
   ) {}
 
   async reply(request: Request, contact: string, body: TextReplyDto) {
@@ -52,6 +55,10 @@ export class MessagingService {
     const user = await this.auth.currentUser(request);
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const messenger = messengerRecipient(contact);
+    const instagram = instagramRecipient(contact);
+    if (instagram && (attachment || replyToId !== undefined || text.length > 1000)) {
+      throw new BadRequestException('Instagram currently supports text replies up to 1,000 characters.');
+    }
     if (messenger && (replyToId !== undefined || (!attachment && text.length > 2000))) {
       throw new BadRequestException('Messenger replies support up to 2,000 characters without a quoted message.');
     }
@@ -67,8 +74,9 @@ export class MessagingService {
     if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
     const { version, phoneId, token } = whatsappConfig();
     const sendMessenger = messenger && this.messenger.senderFor(messenger.pageId);
+    const sendInstagram = instagram && this.instagram.senderFor(instagram.accountId);
     const whatsapp = version && phoneId && token ? { version, phoneId, token } : undefined;
-    if (!sendMessenger && !whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');
+    if (!sendMessenger && !sendInstagram && !whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');
     const previewAttachment = attachment && isAttachmentKind(attachment.type) ? attachment : undefined;
     const accepted = await this.prisma.$transaction(async transaction => {
       await this.workflow.requireReplyPermission(transaction, contact, user);
@@ -79,10 +87,15 @@ export class MessagingService {
       } });
     });
     if (!accepted.count) {
-      if (!attachment && !messenger) return { id };
+      if (!attachment && !messenger && !instagram) return { id };
       const existing = await this.prisma.message.findFirst({ where: { id, contact, senderId: user.id }, select: { status: true } });
-      if (!existing) throw new ConflictException('Upload ID already in use.');
+      if (!existing) throw new ConflictException('Message ID already in use.');
       return { id, status: existing.status };
+    }
+    if (instagram && sendInstagram) {
+      const status = await sendInstagram(instagram.recipientId, text).catch(() => 'unconfirmed');
+      await this.prisma.message.update({ where: { id }, data: { status } });
+      return { id, status };
     }
     if (messenger && sendMessenger) {
       let status = 'unconfirmed';

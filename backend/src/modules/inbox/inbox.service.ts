@@ -11,6 +11,8 @@ import type { AuthenticatedUser } from '../auth/interfaces/authenticated-user.in
 import { decodeCursor, encodeCursor } from './inbox-cursor.js';
 import { messengerContactPrefix } from '../messenger/messenger-contact.js';
 import { MessengerService } from '../messenger/messenger.service.js';
+import { InstagramService } from '../instagram/instagram.service.js';
+import { instagramContactPrefix } from '../instagram/instagram-contact.js';
 
 type ConversationCounts = { mine: number; unassigned: number; all: number; unread: number; assignedUnread: number };
 type JsonChatSummary = Omit<ChatSummary, 'createdAt' | 'latestIncomingAt' | 'resolvedAt'> & {
@@ -27,7 +29,8 @@ export class InboxService {
     private readonly prisma: PrismaService,
     private readonly auth: AuthService,
     private readonly workflow: ChatWorkflowService,
-    private readonly messenger: MessengerService
+    private readonly messenger: MessengerService,
+    private readonly instagram: InstagramService
   ) {}
 
   private conversationRows(user: AuthenticatedUser, contact?: string) {
@@ -63,8 +66,10 @@ export class InboxService {
     const paged = options?.paged === '1';
     const channel = options?.channel;
     const messenger = Prisma.sql`starts_with(contact, ${messengerContactPrefix})`;
+    const instagram = Prisma.sql`starts_with(contact, ${instagramContactPrefix})`;
     const channelFilter = channel === 'messenger' ? messenger
-      : channel === 'whatsapp' ? Prisma.sql`NOT ${messenger}` : Prisma.sql`TRUE`;
+      : channel === 'instagram' ? instagram
+        : channel === 'whatsapp' ? Prisma.sql`NOT ${messenger} AND NOT ${instagram}` : Prisma.sql`TRUE`;
     const visible = Prisma.sql`("assignedToId" IS NULL OR "assignedToId" = ${user.id})`;
     const assigned = user.admin ? Prisma.sql`"assignedToId" IS NOT NULL` : Prisma.sql`FALSE`;
     const rows = this.conversationRows(user);
@@ -124,7 +129,7 @@ export class InboxService {
     const authenticated = performance.now();
     await this.workflow.changeForUser(user, contact, { action: 'open' });
     const assigned = performance.now();
-    await this.messenger.resolveContactName(contact);
+    await Promise.all([this.messenger.resolveContactName(contact), this.instagram.resolveContactName(contact)]);
     const named = performance.now();
     const response = await this.threadWithSummary(user, contact);
     const timing = [

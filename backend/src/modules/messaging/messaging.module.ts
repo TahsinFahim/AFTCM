@@ -6,9 +6,10 @@ import { AuthModule } from '../auth/auth.module.js';
 import { ChatWorkflowModule } from '../chat-workflow/chat-workflow.module.js';
 import { WhatsAppModule } from '../../integrations/whatsapp/whatsapp.module.js';
 import { MessengerModule } from '../messenger/messenger.module.js';
+import { InstagramModule } from '../instagram/instagram.module.js';
 
 @Module({
-  imports: [DatabaseModule, AuthModule, ChatWorkflowModule, WhatsAppModule, MessengerModule],
+  imports: [DatabaseModule, AuthModule, ChatWorkflowModule, WhatsAppModule, MessengerModule, InstagramModule],
   controllers: [MessagingController],
   providers: [MessagingService],
 })

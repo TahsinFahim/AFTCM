@@ -3,6 +3,7 @@ import { PrismaService } from '../../database/prisma.service.js';
 import { cutoff, day } from '../../config/retention.config.js';
 import type { ReportSummary } from './interfaces/report-summary.interface.js';
 import { messengerContactPrefix } from '../messenger/messenger-contact.js';
+import { instagramContactPrefix } from '../instagram/instagram-contact.js';
 
 @Injectable()
 export class ReportsService {
@@ -25,7 +26,11 @@ export class ReportsService {
       where: {
         createdAt: { gte: new Date(Math.max(+start, +cutoff())), lt: new Date(+end + day) },
         ...(channel === 'messenger' ? { contact: { startsWith: messengerContactPrefix } }
-          : channel === 'whatsapp' ? { NOT: { contact: { startsWith: messengerContactPrefix } } } : {})
+          : channel === 'instagram' ? { contact: { startsWith: instagramContactPrefix } }
+            : channel === 'whatsapp' ? { NOT: [
+              { contact: { startsWith: messengerContactPrefix } },
+              { contact: { startsWith: instagramContactPrefix } }
+            ] } : {})
       },
       _count: { _all: true }
     });

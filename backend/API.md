@@ -128,6 +128,21 @@ as WhatsApp. Both channels accept JPG, PNG, PDF, MP3, Ogg Opus, M4A and MP4 uplo
 to 4 MB. Incoming Messenger attachments use the authenticated audio and attachment routes.
 Playback depends on availability at Meta and the configured media retention period.
 
+### Instagram setup
+
+Set `INSTAGRAM_ACCOUNT_ID`, `INSTAGRAM_ACCESS_TOKEN`, and
+`INSTAGRAM_WEBHOOK_VERIFY_TOKEN` in the backend environment. Unified Login is
+the default and uses `graph.facebook.com`. Set `INSTAGRAM_LOGIN_MODE=instagram`
+for a legacy Instagram Login token on `graph.instagram.com`. The Graph API
+version can be overridden using `INSTAGRAM_GRAPH_VERSION`. The signing secret
+uses `WA_APP_SECRET` for the shared Meta app or `INSTAGRAM_APP_SECRET` for a
+separate app.
+
+Configure `/webhooks/instagram` as the callback, subscribe to `messages`, then
+enable the webhook subscription for the Instagram account. The inbox supports
+incoming DMs and text replies within 24 hours. Attachments appear as placeholders.
+Chat lists and reports accept `channel=instagram`.
+
 Use the direct backend URL for these routes.
 
 | Method and path | Caller and behavior |
