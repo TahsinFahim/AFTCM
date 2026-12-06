@@ -18,6 +18,7 @@ import { messengerRecipient } from '../messenger/messenger-contact.js';
 import { lockMessengerReceipts, messengerReadKey, messengerReceiptKey } from '../messenger/messenger-receipts.js';
 import { InstagramService } from '../instagram/instagram.service.js';
 import { instagramRecipient } from '../instagram/instagram-contact.js';
+import { instagramReceiptKey, lockInstagramReceipt } from '../instagram/instagram-receipts.js';
 
 @Injectable()
 export class MessagingService {
@@ -93,8 +94,15 @@ export class MessagingService {
       return { id, status: existing.status };
     }
     if (instagram && sendInstagram) {
-      const status = await sendInstagram(instagram.recipientId, text).catch(() => 'unconfirmed');
-      await this.prisma.message.update({ where: { id }, data: { status } });
+      const result = await sendInstagram(instagram.recipientId, text).catch(() => ({ status: 'unconfirmed', mid: undefined }));
+      const key = result.mid ? instagramReceiptKey(contact, result.mid) : undefined;
+      const status = await this.prisma.$transaction(async transaction => {
+        if (key) await lockInstagramReceipt(transaction, key);
+        const receipt = key ? await transaction.deliveryStatus.findUnique({ where: { whatsappId: key } }) : undefined;
+        const status = receipt?.status === 'read' ? 'read' : result.status;
+        await transaction.message.update({ where: { id }, data: { status, whatsappId: key } });
+        return status;
+      });
       return { id, status };
     }
     if (messenger && sendMessenger) {

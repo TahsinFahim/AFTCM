@@ -138,9 +138,10 @@ version can be overridden using `INSTAGRAM_GRAPH_VERSION`. The signing secret
 uses `WA_APP_SECRET` for the shared Meta app or `INSTAGRAM_APP_SECRET` for a
 separate app.
 
-Configure `/webhooks/instagram` as the callback, subscribe to `messages`, then
+Configure `/webhooks/instagram` as the callback, subscribe to `messages` and `messaging_seen`, then
 enable the webhook subscription for the Instagram account. The inbox supports
-incoming DMs and text replies within 24 hours. Attachments appear as placeholders.
+incoming DMs and text replies within 24 hours. Instagram reports sent and read
+in the inbox. Attachments appear as placeholders.
 Chat lists and reports accept `channel=instagram`.
 
 Use the direct backend URL for these routes.
