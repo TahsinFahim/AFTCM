@@ -22,6 +22,11 @@ export class MessagingController {
     return this.service.edit(request, contact, body);
   }
 
+  @Patch('api/chats/:contact/reaction')
+  react(@Req() request: Request, @Param('contact') contact: string, @Body('id') id: unknown, @Body('emoji') emoji: unknown) {
+    return this.service.react(request, contact, id, emoji);
+  }
+
   @Post('api/chats/:contact/attachment')
   @UseInterceptors(FileInterceptor('file', {
     limits: { fileSize: maxAttachmentBytes + 1, files: 1, fields: 4, fieldSize: 100 }

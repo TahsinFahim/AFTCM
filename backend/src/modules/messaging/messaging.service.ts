@@ -69,6 +69,34 @@ export class MessagingService {
     });
   }
 
+  async react(request: Request, contact: string, id: unknown, emoji: unknown) {
+    requireJson(request);
+    const user = await this.auth.currentUser(request);
+    const recipient = messengerRecipient(contact);
+    if (!recipient || typeof id !== 'string' || !id || id.length > 100 ||
+      (emoji !== null && (typeof emoji !== 'string' || !['👍', '❤️', '😂', '😮', '😢', '😠', '👎'].includes(emoji)))) {
+      throw new BadRequestException('Invalid Messenger reaction.');
+    }
+    const [message, latestIncoming] = await this.prisma.$transaction(async transaction => {
+      await this.workflow.requireReplyPermission(transaction, contact, user);
+      return Promise.all([
+        transaction.message.findFirst({
+          where: { id, contact, createdAt: { gte: cutoff() }, status: { in: ['received', 'sent', 'delivered', 'read'] } },
+          select: { providerMessageId: true }
+        }),
+        transaction.message.findFirst({
+          where: { contact, incoming: true }, orderBy: { createdAt: 'desc' }, select: { createdAt: true }
+        })
+      ]);
+    });
+    if (!message?.providerMessageId) throw new BadRequestException('This message is unavailable for reactions.');
+    if (!latestIncoming || Date.now() - +latestIncoming.createdAt >= day) {
+      throw new BadRequestException('The 24-hour messaging window is closed.');
+    }
+    await this.messenger.react(recipient.pageId, recipient.recipientId, contact, message.providerMessageId, emoji);
+    return { id };
+  }
+
   async sendAttachment(request: Request, contact: string, id: AttachmentReplyDto["id"],
     voice: AttachmentReplyDto["voice"], replyToId: AttachmentReplyDto["replyToId"], file: Upload | undefined, batchId?: unknown) {
     if (request.get('x-inbox-upload') !== '1') throw new ForbiddenException();

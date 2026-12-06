@@ -59,6 +59,11 @@ model Message {
   body         String
   originalBody String?
   editedAt     DateTime?
+  messengerEditVersion Int?
+  messengerPageReaction String?
+  messengerPageReactionAt DateTime?
+  messengerCustomerReaction String?
+  messengerCustomerReactionAt DateTime?
   audioMediaId String?
   audioMimeType String?
   attachmentId String?

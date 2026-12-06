@@ -5,7 +5,7 @@ import { equal } from '../../common/security/constant-time.js';
 import { cutoff } from '../../config/retention.config.js';
 import { PrismaService } from '../../database/prisma.service.js';
 import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
-import type { MessengerEvent } from './interfaces/messenger-event.interface.js';
+import type { MessengerEvent, MessengerItem } from './interfaces/messenger-event.interface.js';
 import { messengerContact, messengerRecipient } from './messenger-contact.js';
 import { fetchMessengerMedia, incomingMessengerMedia, messengerMediaUrl } from './messenger-media.js';
 import { lockMessengerReceipts, messengerReceiptKey, recordMessengerRead } from './messenger-receipts.js';
@@ -39,12 +39,45 @@ export class MessengerService {
     if (event?.object !== 'page' || !pageId || !Array.isArray(event.entry)) return 'OK';
 
     for (const entry of event.entry) {
-      if (entry?.id !== pageId || !Array.isArray(entry.messaging)) continue;
-      for (const item of entry.messaging) {
+      if (entry?.id !== pageId) continue;
+      const changes = Array.isArray(entry.changes) ? entry.changes
+        .filter(change => change?.field === 'message_edits' || change?.field === 'message_reactions')
+        .map(change => change.value) : [];
+      const items: (MessengerItem | undefined)[] = [...(Array.isArray(entry.messaging) ? entry.messaging : []), ...changes];
+      for (const item of items) {
+        if (!item) continue;
         const message = item?.message;
-        const sender = item?.sender?.id;
-        if (typeof sender !== 'string' || !/^\d{1,40}$/.test(sender) || item.recipient?.id !== pageId) continue;
-        const contact = messengerContact(pageId, sender);
+        const fromPage: boolean = item.sender?.id === pageId;
+        const customer: string | undefined = fromPage ? item.recipient?.id : item.sender?.id;
+        if (typeof customer !== 'string' || !/^\d{1,40}$/.test(customer) || customer === pageId ||
+          (!fromPage && item.recipient?.id !== pageId)) continue;
+        const contact = messengerContact(pageId, customer);
+        const createdAt = new Date(item.timestamp ?? NaN);
+        const edit = item.message_edit;
+        if (edit) {
+          const { mid, text, num_edit: version } = edit;
+          if (typeof mid === 'string' && mid && mid.length <= 512 && typeof text === 'string' &&
+            text.length <= 2000 && typeof version === 'number' && Number.isInteger(version) &&
+            version >= 0 && version <= 2147483647 && Number.isFinite(+createdAt) && createdAt >= cutoff()) {
+            await this.prisma.$executeRaw`
+              UPDATE "Message" SET "originalBody" = COALESCE("originalBody", body), body = ${text},
+                "editedAt" = ${createdAt}, "messengerEditVersion" = ${version}
+              WHERE contact = ${contact} AND "providerMessageId" = ${mid} AND incoming = ${!fromPage}
+                AND "createdAt" >= ${cutoff()}
+                AND ("messengerEditVersion" IS NULL OR "messengerEditVersion" < ${version})`;
+          }
+          continue;
+        }
+        const reaction = item.reaction;
+        if (reaction) {
+          const { mid, action, emoji } = reaction;
+          if (typeof mid === 'string' && mid && mid.length <= 512 && Number.isFinite(+createdAt) &&
+            createdAt >= cutoff() && (action === 'unreact' || (action === 'react' && typeof emoji === 'string' && emoji && emoji.length <= 32))) {
+            await this.recordReaction(contact, mid, fromPage, action === 'react' ? emoji! : null, createdAt);
+          }
+          continue;
+        }
+        if (fromPage) continue;
         if (item.delivery || item.read) {
           const watermark = item.read?.watermark;
           const mids = Array.isArray(item.delivery?.mids) ? item.delivery.mids.slice(0, 100)
@@ -68,7 +101,6 @@ export class MessengerService {
           });
           continue;
         }
-        const createdAt = new Date(item?.timestamp ?? NaN);
         if (!message || message.is_echo || typeof message.mid !== 'string' || !message.mid || message.mid.length > 512 ||
             !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
         // Stable ID keeps webhook retries idempotent without changing IDs for WhatsApp messages.
@@ -112,6 +144,31 @@ export class MessengerService {
       return undefined;
     }
     return { token, version };
+  }
+
+  private recordReaction(contact: string, mid: string, fromPage: boolean, emoji: string | null, at: Date) {
+    const timestamp = fromPage ? 'messengerPageReactionAt' : 'messengerCustomerReactionAt';
+    const field = fromPage ? 'messengerPageReaction' : 'messengerCustomerReaction';
+    return this.prisma.message.updateMany({
+      where: { contact, providerMessageId: mid, createdAt: { gte: cutoff() },
+        OR: [{ [timestamp]: null }, { [timestamp]: { lt: at } }] },
+      data: { [field]: emoji, [timestamp]: at }
+    });
+  }
+
+  async react(pageId: string, recipientId: string, contact: string, mid: string, emoji: string | null) {
+    const credentials = this.pageCredentials(pageId);
+    if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
+    const at = new Date();
+    const response = await fetch(`https://graph.facebook.com/${credentials.version}/${pageId}/messages`, {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + credentials.token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ recipient: { id: recipientId }, sender_action: emoji ? 'react' : 'unreact',
+        payload: { message_id: mid, ...(emoji ? { reaction: emoji } : {}) } }),
+      signal: AbortSignal.timeout(10_000)
+    }).catch(() => null);
+    if (!response?.ok) throw new BadGatewayException('Messenger could not apply this reaction.');
+    await this.recordReaction(contact, mid, true, emoji, at);
   }
 
   async resolveContactName(contact: string) {
