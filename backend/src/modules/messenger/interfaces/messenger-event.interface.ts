@@ -13,7 +13,7 @@ export interface MessengerEvent {
       timestamp?: number;
       delivery?: { mids?: unknown[] };
       read?: { watermark?: number };
-      message?: { mid?: string; text?: string; is_echo?: boolean; attachments?: MessengerAttachment[] };
+      message?: { mid?: string; text?: string; is_echo?: boolean; reply_to?: { mid?: string }; attachments?: MessengerAttachment[] };
     }[];
   }[];
 }

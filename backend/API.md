@@ -127,6 +127,9 @@ parameter for both. Messenger supports text and media replies from the same chat
 as WhatsApp. Both channels accept JPG, PNG, PDF, MP3, Ogg Opus, M4A and MP4 uploads up
 to 4 MB. Incoming Messenger attachments use the authenticated audio and attachment routes.
 Playback depends on availability at Meta and the configured media retention period.
+Quoted replies include `reply_to` in the Messenger request when the original
+provider message ID is available. Older Messenger messages retain the quote
+within the inbox.
 
 ### Instagram setup
 
@@ -141,7 +144,8 @@ separate app.
 Configure `/webhooks/instagram` as the callback, subscribe to `messages` and `messaging_seen`, then
 enable the webhook subscription for the Instagram account. The inbox supports
 incoming DMs and text replies within 24 hours. Instagram reports sent and read
-in the inbox. Attachments appear as placeholders.
+in the inbox. Quoted replies retain the quote within the inbox for Unified Login.
+Attachments appear as placeholders.
 Chat lists and reports accept `channel=instagram`.
 
 Use the direct backend URL for these routes.

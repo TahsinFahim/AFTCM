@@ -79,6 +79,11 @@ export class MessengerService {
             select: { contactName: true }
           });
           const attachments = Array.isArray(message.attachments) ? message.attachments.slice(0, 30) : [];
+          const quotedMid = message.reply_to?.mid;
+          const quoted = typeof quotedMid === 'string' && quotedMid && quotedMid.length <= 512
+            ? await transaction.message.findFirst({
+              where: { contact, providerMessageId: quotedMid, createdAt: { gte: cutoff() } }, select: { id: true }
+            }) : null;
           const inserted = await transaction.message.createMany({ skipDuplicates: true, data:
             (attachments.length ? attachments : [undefined]).map((attachment, index) => {
               const media = attachment && incomingMessengerMedia(attachment, message.mid!, index);
@@ -88,6 +93,7 @@ export class MessengerService {
               return {
                 id: index ? `${id}:${index}` : id,
                 contact, contactName: known?.contactName, body, incoming: true, status: 'received',
+                providerMessageId: index === 0 ? message.mid : undefined, replyToId: index === 0 ? quoted?.id : undefined,
                 createdAt: new Date(+createdAt + index), ...media
               };
             })
@@ -143,10 +149,13 @@ export class MessengerService {
     const credentials = this.pageCredentials(pageId);
     if (!credentials) throw new BadGatewayException('Messenger API configuration is missing.');
     const { token, version } = credentials;
-    return (recipientId: string, message: object) => fetch(`https://graph.facebook.com/${version}/${pageId}/messages`, {
+    return (recipientId: string, message: object, replyMid?: string) => fetch(`https://graph.facebook.com/${version}/${pageId}/messages`, {
       method: 'POST',
       headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recipient: { id: recipientId }, messaging_type: 'RESPONSE', message }),
+      body: JSON.stringify({
+        recipient: { id: recipientId }, messaging_type: 'RESPONSE', message,
+        ...(replyMid ? { reply_to: { mid: replyMid } } : {})
+      }),
       signal: AbortSignal.timeout(10_000)
     });
   }

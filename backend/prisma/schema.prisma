@@ -53,6 +53,7 @@ model Session {
 model Message {
   id           String   @id @default(uuid())
   whatsappId   String?  @unique
+  providerMessageId String?
   contact      String
   contactName  String?
   body         String

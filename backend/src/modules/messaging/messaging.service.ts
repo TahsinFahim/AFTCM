@@ -57,11 +57,11 @@ export class MessagingService {
     if (typeof id !== 'string' || !/^[a-f0-9-]{36}$/i.test(id)) throw new BadRequestException('Enter a valid reply.');
     const messenger = messengerRecipient(contact);
     const instagram = instagramRecipient(contact);
-    if (instagram && (attachment || replyToId !== undefined || text.length > 1000)) {
+    if (instagram && (attachment || text.length > 1000)) {
       throw new BadRequestException('Instagram currently supports text replies up to 1,000 characters.');
     }
-    if (messenger && (replyToId !== undefined || (!attachment && text.length > 2000))) {
-      throw new BadRequestException('Messenger replies support up to 2,000 characters without a quoted message.');
+    if (messenger && !attachment && text.length > 2000) {
+      throw new BadRequestException('Messenger replies support up to 2,000 characters.');
     }
     const last = await this.prisma.message.findFirst({ where: { contact, incoming: true }, orderBy: { createdAt: 'desc' } });
     if (!last || Date.now() - +last.createdAt >= day) throw new BadRequestException('The 24-hour reply window is closed.');
@@ -69,10 +69,12 @@ export class MessagingService {
       throw new BadRequestException('Invalid quoted message.');
     }
     const quoted = typeof replyToId === 'string' ? await this.prisma.message.findFirst({
-      where: { id: replyToId, contact, createdAt: { gte: cutoff() } },
-      select: { id: true, whatsappId: true }
+      where: { id: replyToId, contact, status: { notIn: ['failed', 'pending'] }, createdAt: { gte: cutoff() } },
+      select: { id: true, whatsappId: true, providerMessageId: true }
     }) : null;
-    if (replyToId !== undefined && !quoted?.whatsappId) throw new BadRequestException('The quoted message is no longer available.');
+    if (replyToId !== undefined && (!quoted || (!messenger && !instagram && !quoted.whatsappId))) {
+      throw new BadRequestException('The quoted message is no longer available.');
+    }
     const { version, phoneId, token } = whatsappConfig();
     const sendMessenger = messenger && this.messenger.senderFor(messenger.pageId);
     const sendInstagram = instagram && this.instagram.senderFor(instagram.accountId);
@@ -109,6 +111,7 @@ export class MessagingService {
       let status = 'unconfirmed';
       let reference: string | undefined;
       let receiptKey: string | undefined;
+      let providerMessageId: string | undefined;
       let submittedAt: Date | undefined;
       let attemptedSend = false;
       try {
@@ -121,11 +124,12 @@ export class MessagingService {
         }
         attemptedSend = true;
         submittedAt = new Date();
-        const response = await sendMessenger(messenger.recipientId, message);
+        const response = await sendMessenger(messenger.recipientId, message, quoted?.providerMessageId ?? undefined);
         if (response.ok) {
           const result = await response.json() as { message_id?: string };
           if (typeof result.message_id === 'string' && result.message_id) {
             status = 'sent';
+            providerMessageId = result.message_id;
             receiptKey = messengerReceiptKey(contact, result.message_id);
             if (attachment) reference = JSON.stringify({ mid: result.message_id, index: 0 });
           }
@@ -145,7 +149,7 @@ export class MessagingService {
           else if (receipts.some(receipt => receipt.whatsappId === receiptKey)) status = 'delivered';
         }
         await transaction.message.update({ where: { id }, data: {
-          status, whatsappId: receiptKey, createdAt: receiptKey ? submittedAt : undefined,
+          status, whatsappId: receiptKey, providerMessageId, createdAt: receiptKey ? submittedAt : undefined,
           ...(attachment?.type === 'audio' ? { audioMediaId: reference, audioMimeType: attachment.mime } : { attachmentId: reference })
         } });
       });

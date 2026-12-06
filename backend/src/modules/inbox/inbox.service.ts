@@ -176,8 +176,9 @@ export class InboxService {
     });
     const staleBefore = Date.now() - pendingTimeout;
     const mediaCutoff = Date.now() - mediaRetention;
-    const items = messages.slice(0, messagePageSize).reverse().map(({ audioMediaId, audioMimeType, attachmentId, attachmentType, attachmentMimeType, attachmentFilename, ...message }) => ({
+    const items = messages.slice(0, messagePageSize).reverse().map(({ providerMessageId, audioMediaId, audioMimeType, attachmentId, attachmentType, attachmentMimeType, attachmentFilename, ...message }) => ({
       ...message,
+      nativeQuoteAvailable: Boolean(providerMessageId),
       status: message.status === 'pending' && +message.createdAt < staleBefore ? 'unconfirmed' : message.status,
       ...(audioMediaId && message.status !== 'failed' && +message.createdAt >= mediaCutoff ? { audioAvailable: true } : {}),
       ...(isAttachmentKind(attachmentType) ? { attachment: {
