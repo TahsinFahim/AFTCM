@@ -119,7 +119,7 @@ Set `MESSENGER_APP_SECRET` for a separate Messenger app. The Graph version defau
 
 After deploying, configure the Messenger callback at `/webhooks/messenger` on the
 public backend. Use the same verify token and subscribe the configured Page to the
-`messages` field. Test within the standard 24-hour reply window.
+`messages`, `message_deliveries`, and `message_reads` fields. Test within the standard 24-hour reply window.
 
 Messenger conversations use an opaque channel-prefixed contact key scoped to the Page.
 The chat and report list APIs accept `channel=whatsapp` or `channel=messenger`. Omit the

@@ -15,6 +15,7 @@ import type { WhatsAppUpload, WhatsAppSendResult } from '../../integrations/what
 import { validateAttachment } from './attachment.js';
 import { MessengerService } from '../messenger/messenger.service.js';
 import { messengerRecipient } from '../messenger/messenger-contact.js';
+import { lockMessengerReceipts, messengerReadKey, messengerReceiptKey } from '../messenger/messenger-receipts.js';
 
 @Injectable()
 export class MessagingService {
@@ -86,6 +87,8 @@ export class MessagingService {
     if (messenger && sendMessenger) {
       let status = 'unconfirmed';
       let reference: string | undefined;
+      let receiptKey: string | undefined;
+      let submittedAt: Date | undefined;
       let attemptedSend = false;
       try {
         let message: object = { text };
@@ -96,11 +99,13 @@ export class MessagingService {
           message = { attachment: { type, payload: { attachment_id: attachmentId } } };
         }
         attemptedSend = true;
+        submittedAt = new Date();
         const response = await sendMessenger(messenger.recipientId, message);
         if (response.ok) {
           const result = await response.json() as { message_id?: string };
           if (typeof result.message_id === 'string' && result.message_id) {
             status = 'sent';
+            receiptKey = messengerReceiptKey(contact, result.message_id);
             if (attachment) reference = JSON.stringify({ mid: result.message_id, index: 0 });
           }
         } else if (response.status < 500) {
@@ -109,10 +114,20 @@ export class MessagingService {
       } catch {
         if (!attemptedSend) status = 'failed';
       }
-      await this.prisma.message.update({ where: { id }, data: {
-        status,
-        ...(attachment?.type === 'audio' ? { audioMediaId: reference, audioMimeType: attachment.mime } : { attachmentId: reference })
-      } });
+      await this.prisma.$transaction(async transaction => {
+        if (receiptKey && submittedAt) {
+          await lockMessengerReceipts(transaction, contact);
+          const receipts = await transaction.deliveryStatus.findMany({
+            where: { whatsappId: { in: [receiptKey, messengerReadKey(contact)] } }
+          });
+          if (receipts.some(receipt => receipt.status === 'read' && receipt.updatedAt >= submittedAt!)) status = 'read';
+          else if (receipts.some(receipt => receipt.whatsappId === receiptKey)) status = 'delivered';
+        }
+        await transaction.message.update({ where: { id }, data: {
+          status, whatsappId: receiptKey, createdAt: receiptKey ? submittedAt : undefined,
+          ...(attachment?.type === 'audio' ? { audioMediaId: reference, audioMimeType: attachment.mime } : { attachmentId: reference })
+        } });
+      });
       return { id, status };
     }
     if (!whatsapp) throw new BadGatewayException('WhatsApp API configuration is missing.');

@@ -11,6 +11,8 @@ export interface MessengerEvent {
       sender?: { id?: string };
       recipient?: { id?: string };
       timestamp?: number;
+      delivery?: { mids?: unknown[] };
+      read?: { watermark?: number };
       message?: { mid?: string; text?: string; is_echo?: boolean; attachments?: MessengerAttachment[] };
     }[];
   }[];

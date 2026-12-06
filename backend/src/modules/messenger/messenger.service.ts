@@ -8,6 +8,7 @@ import { ChatWorkflowService } from '../chat-workflow/chat-workflow.service.js';
 import type { MessengerEvent } from './interfaces/messenger-event.interface.js';
 import { messengerContact, messengerRecipient } from './messenger-contact.js';
 import { fetchMessengerMedia, incomingMessengerMedia, messengerMediaUrl } from './messenger-media.js';
+import { lockMessengerReceipts, messengerReceiptKey, recordMessengerRead } from './messenger-receipts.js';
 
 type AttachmentMetadata = {
   file_url?: string;
@@ -42,11 +43,34 @@ export class MessengerService {
       for (const item of entry.messaging) {
         const message = item?.message;
         const sender = item?.sender?.id;
+        if (typeof sender !== 'string' || !/^\d{1,40}$/.test(sender) || item.recipient?.id !== pageId) continue;
+        const contact = messengerContact(pageId, sender);
+        if (item.delivery || item.read) {
+          const watermark = item.read?.watermark;
+          const mids = Array.isArray(item.delivery?.mids) ? item.delivery.mids.slice(0, 100)
+            .filter((mid): mid is string => typeof mid === 'string' && Boolean(mid) && mid.length <= 512) : [];
+          const keys = mids.map(mid => messengerReceiptKey(contact, mid));
+          const readAt = typeof watermark === 'number' && Number.isSafeInteger(watermark) &&
+            watermark >= +cutoff() && watermark <= Date.now() + 60_000 ? new Date(watermark) : undefined;
+          if (keys.length || readAt) await this.prisma.$transaction(async transaction => {
+            await lockMessengerReceipts(transaction, contact);
+            if (keys.length) {
+              await transaction.deliveryStatus.createMany({
+                data: keys.map(whatsappId => ({ whatsappId, status: 'delivered', rank: 3 })),
+                skipDuplicates: true
+              });
+              await transaction.message.updateMany({
+                where: { contact, incoming: false, status: 'sent', whatsappId: { in: keys } },
+                data: { status: 'delivered' }
+              });
+            }
+            if (readAt) await recordMessengerRead(transaction, contact, readAt);
+          });
+          continue;
+        }
         const createdAt = new Date(item?.timestamp ?? NaN);
         if (!message || message.is_echo || typeof message.mid !== 'string' || !message.mid || message.mid.length > 512 ||
-            typeof sender !== 'string' || !/^\d{1,40}$/.test(sender) ||
-            item.recipient?.id !== pageId || !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
-        const contact = messengerContact(pageId, sender);
+            !Number.isFinite(+createdAt) || createdAt < cutoff()) continue;
         // Stable ID keeps webhook retries idempotent without changing IDs for WhatsApp messages.
         const id = 'messenger:' + createHash('sha256').update(JSON.stringify([contact, message.mid])).digest('hex');
         await this.prisma.$transaction(async transaction => {
