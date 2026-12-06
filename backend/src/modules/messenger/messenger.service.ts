@@ -41,7 +41,7 @@ export class MessengerService {
     for (const entry of event.entry) {
       if (entry?.id !== pageId) continue;
       const changes = Array.isArray(entry.changes) ? entry.changes
-        .filter(change => change?.field === 'message_edits' || change?.field === 'message_reactions')
+        .filter(change => ['message_edits', 'message_reactions', 'message_deliveries', 'message_reads'].includes(change?.field ?? ''))
         .map(change => change.value) : [];
       const items: (MessengerItem | undefined)[] = [...(Array.isArray(entry.messaging) ? entry.messaging : []), ...changes];
       for (const item of items) {
@@ -49,8 +49,9 @@ export class MessengerService {
         const message = item?.message;
         const fromPage: boolean = item.sender?.id === pageId;
         const customer: string | undefined = fromPage ? item.recipient?.id : item.sender?.id;
+        const isReceipt = Boolean(item.delivery || item.read);
         if (typeof customer !== 'string' || !/^\d{1,40}$/.test(customer) || customer === pageId ||
-          (!fromPage && item.recipient?.id !== pageId)) continue;
+          (!fromPage && item.recipient?.id !== pageId && !(isReceipt && item.recipient?.id == null))) continue;
         const contact = messengerContact(pageId, customer);
         const createdAt = new Date(item.timestamp ?? NaN);
         const edit = item.message_edit;
